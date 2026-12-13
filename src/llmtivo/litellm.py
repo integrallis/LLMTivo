@@ -24,7 +24,7 @@ from collections.abc import Iterator
 from typing import Any
 
 from llmtivo.codec import AUTO, Codec
-from llmtivo.intercept import RequestBuilder, first_of, patched
+from llmtivo.intercept import RequestBuilder, first_of, patched, rebound
 from llmtivo.keys import NOT_ASKED, DescribedRequest
 from llmtivo.langchain import chat_targets
 from llmtivo.recorder import Recorder  # noqa: TC001 - part of the public signatures
@@ -34,13 +34,12 @@ _TYPE_KEY = "__litellm_class__"
 
 
 def _request(
-    instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any], asked: str
+    instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any], *names: str
 ) -> dict[str, Any]:
-    """`asked` names the parameter that carries the question."""
-    if instance is None:  # `completion(model, messages)`
-        given = dict(zip(("model", asked), args, strict=False)) | kwargs
-    else:  # `client.invoke(messages)`
-        given = {asked: args[0], **kwargs} if args else dict(kwargs)
+    """`names` are what the positional arguments are called, in order."""
+    if instance is not None:  # `client.invoke(messages)`: no model among them
+        names = tuple(name for name in names if name != "model")
+    given = dict(zip(names, args, strict=False)) | kwargs
     model = given.pop("model", None) or first_of(instance, "model", "model_name")
     request = DescribedRequest(model=str(model))
     request.update({k: v for k, v in given.items() if v is not None and k not in NOT_ASKED})
@@ -67,14 +66,19 @@ def litellm_request(instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
     `ChatLiteLLM`, where it is an attribute. Everything else that is part of the question goes in
     too; sampling and transport do not.
     """
-    return _request(instance, args, kwargs, "messages")
+    return _request(instance, args, kwargs, "model", "messages")
 
 
 def litellm_embedding_request(
     instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> dict[str, Any]:
     """The request dict for `embedding(model=..., input=[...])`. The input IS the question."""
-    return _request(instance, args, kwargs, "input")
+    return _request(instance, args, kwargs, "model", "input")
+
+
+def _called_with(*names: str) -> RequestBuilder:
+    """Describes a call to a function whose first parameters are `names`."""
+    return lambda instance, args, kwargs: _request(instance, args, kwargs, *names)
 
 
 def _encode(response: Any) -> Any:
@@ -107,12 +111,23 @@ def _decode(payload: Any) -> Any:
 #: Translates LiteLLM responses to and from the JSON on the tape.
 RESPONSE_CODEC = Codec(_encode, _decode)
 
-#: The module's entry points, and how to describe a call to each.
-_FUNCTIONS: dict[str, RequestBuilder] = {
-    "completion": litellm_request,
-    "acompletion": litellm_request,
-    "embedding": litellm_embedding_request,
-    "aembedding": litellm_embedding_request,
+#: The module's entry points: how to describe a call to each, and how to store what it returns.
+#:
+#: Absent on purpose: images, speech and transcription, whose answers are files.
+_FUNCTIONS: dict[str, tuple[RequestBuilder, Codec]] = {
+    "completion": (litellm_request, RESPONSE_CODEC),
+    "acompletion": (litellm_request, RESPONSE_CODEC),
+    "embedding": (litellm_embedding_request, RESPONSE_CODEC),
+    "aembedding": (litellm_embedding_request, RESPONSE_CODEC),
+    "responses": (_called_with("input", "model"), AUTO),
+    "aresponses": (_called_with("input", "model"), AUTO),
+    "text_completion": (_called_with("prompt", "model"), AUTO),
+    "atext_completion": (_called_with("prompt", "model"), AUTO),
+    "rerank": (_called_with("model", "query", "documents"), AUTO),
+    "arerank": (_called_with("model", "query", "documents"), AUTO),
+    "moderation": (_called_with("input", "model"), AUTO),
+    "amoderation": (_called_with("input", "model"), AUTO),
+    "anthropic_messages": (_called_with("max_tokens", "messages", "model"), AUTO),
 }
 
 
@@ -139,8 +154,8 @@ def _targets() -> list[tuple[Any, ...]]:
         import litellm
 
         found += [
-            (litellm, name, build, None, RESPONSE_CODEC)
-            for name, build in _FUNCTIONS.items()
+            (litellm, name, build, None, codec)
+            for name, (build, codec) in _FUNCTIONS.items()
             if hasattr(litellm, name)
         ]
     return found
@@ -154,6 +169,10 @@ def patched_litellm(recorder: Recorder) -> Iterator[Recorder]:
     them in the order they actually happened, which is what makes the tape an account of the run
     rather than a set of per-client fragments.
 
+    Functions imported by name, as in `from litellm import completion`, are found in the modules
+    that hold them. One kept anywhere else, such as a default argument or an attribute of an object,
+    cannot be.
+
     Raises if LiteLLM is not installed at all — a silent no-op would look exactly like a test whose
     model calls were recorded, which is the failure this library exists to prevent.
     """
@@ -164,6 +183,7 @@ def patched_litellm(recorder: Recorder) -> Iterator[Recorder]:
             "llmtivo.intercept.patched to name the client yourself"
         )
 
+    originals = [(t, name, getattr(t, name)) for t, name, *_ in targets if not isinstance(t, type)]
     with contextlib.ExitStack() as stack:
         for target, method, build_request, seam, codec in targets:
             stack.enter_context(
@@ -177,5 +197,7 @@ def patched_litellm(recorder: Recorder) -> Iterator[Recorder]:
                     _finish=False,
                 )
             )
+        swaps = [(original, getattr(module, name)) for module, name, original in originals]
+        stack.enter_context(rebound(swaps, outside="litellm"))
         yield recorder
         recorder.finish()

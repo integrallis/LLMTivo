@@ -11,6 +11,7 @@ without them made a replayed graph stream nothing. So a replayed call goes throu
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 from collections.abc import Iterator
 from typing import Any
@@ -154,6 +155,82 @@ class ChatStreamSeam(Seam):
             if hasattr(running, "__anext__")
             else _alongside(running, out)
         )
+
+
+def _text_from_tape(model: Any, texts: list[str], error: Exception | None) -> Any:
+    """A copy of a text-completion `model` that answers from the tape. See `_from_tape`."""
+    from langchain_core.outputs import Generation, GenerationChunk, LLMResult
+
+    def generate(prompts: Any, *_args: Any, **_kwargs: Any) -> Any:
+        if error is not None:
+            raise error
+        # a stream of a model that cannot stream is one whole answer
+        answers = texts if len(prompts) == len(texts) else ["".join(texts)]
+        return LLMResult(generations=[[Generation(text=text)] for text in answers])
+
+    async def agenerate(*args: Any, **kwargs: Any) -> Any:
+        return generate(*args, **kwargs)
+
+    def stream(
+        _prompt: Any, stop: Any = None, run_manager: Any = None, **_kw: Any
+    ) -> Iterator[Any]:
+        for text in texts:
+            chunk = GenerationChunk(text=text)
+            if run_manager:
+                run_manager.on_llm_new_token(text, chunk=chunk)
+            yield chunk
+        if error is not None:
+            raise error
+
+    async def astream(_prompt: Any, stop: Any = None, run_manager: Any = None, **_kw: Any) -> Any:
+        for text in texts:
+            chunk = GenerationChunk(text=text)
+            if run_manager:
+                await run_manager.on_llm_new_token(text, chunk=chunk)
+            yield chunk
+        if error is not None:
+            raise error
+
+    stand_in = copy.copy(model)
+    vars(stand_in).update(
+        _generate=generate, _agenerate=agenerate, _stream=stream, _astream=astream, cache=False
+    )
+    return stand_in
+
+
+class TextSeam(Seam):
+    """`invoke` and `batch` of a text-completion model."""
+
+    @staticmethod
+    def replay(
+        original: Any, instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any], out: Outcome
+    ) -> Any:
+        """The recorded text, from a real call whose provider methods read the tape."""
+        texts = out.value if isinstance(out.value, list) else [out.value]
+        if any(not isinstance(text, str) for text in texts) and out.error is None:
+            return _ready(original, out)  # `return_exceptions=True` gave back an error
+        return original(_text_from_tape(instance, texts, out.error), *args, **kwargs)
+
+
+def _ready(original: Any, out: Outcome) -> Any:
+    """The recorded value as it is, awaitable if the caller is going to await it."""
+
+    async def later() -> Any:
+        return out.get()
+
+    return later() if inspect.iscoroutinefunction(inspect.unwrap(original)) else out.get()
+
+
+class TextStreamSeam(Seam):
+    """`stream` of a text-completion model."""
+
+    @staticmethod
+    def replay(
+        original: Any, instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any], out: Outcome
+    ) -> Any:
+        """The recorded pieces, announced as a live stream announces them."""
+        stand_in = _text_from_tape(instance, out.value, out.error)
+        return original(stand_in, *args, **kwargs)
 
 
 def _alongside(running: Iterator[Any], out: Outcome) -> Iterator[Any]:

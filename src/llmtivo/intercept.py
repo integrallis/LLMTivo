@@ -26,8 +26,10 @@ from __future__ import annotations
 import contextlib
 import functools
 import inspect
+import sys
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from types import ModuleType
 from typing import Any
 
 from llmtivo.codec import AUTO, Codec
@@ -50,6 +52,10 @@ class Seam:
     ) -> tuple[tuple[Any, ...], dict[str, Any]]:
         """The arguments to perform a LIVE call with. Anything put in `notes` goes on the tape."""
         return args, kwargs
+
+    def ignores(self, instance: Any) -> bool:
+        """Whether calls on this object are left alone: neither recorded nor answered."""
+        return False
 
     #: `replay(original, instance, args, kwargs, outcome)` gives the caller its recorded answer.
     #: None means the decoded response is the whole answer.
@@ -144,6 +150,9 @@ def _wrap(
 ) -> Any:
     """`original`, routed through `recorder`, as the same kind of callable it already was."""
 
+    def passes(arguments: tuple[Any, ...]) -> bool:
+        return is_nested(recorder) or (is_method and seam.ignores(arguments[0]))
+
     class Routed:
         """One call: its request, how to perform it, and how to answer it from tape."""
 
@@ -182,7 +191,7 @@ def _wrap(
     if inspect.isasyncgenfunction(original):
 
         async def async_gen_wrapper(*args: Any, **kwargs: Any) -> Any:
-            if is_nested(recorder):
+            if passes(args):
                 source = original(*args, **kwargs)
             else:
                 call = Routed(args, kwargs)
@@ -197,7 +206,7 @@ def _wrap(
     elif inspect.isgeneratorfunction(original):
 
         def gen_wrapper(*args: Any, **kwargs: Any) -> Any:
-            if is_nested(recorder):
+            if passes(args):
                 yield from original(*args, **kwargs)
                 return
             call = Routed(args, kwargs)
@@ -207,7 +216,7 @@ def _wrap(
     elif inspect.iscoroutinefunction(inspect.unwrap(original)):
 
         async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-            if is_nested(recorder):
+            if passes(args):
                 return await original(*args, **kwargs)
             call = Routed(args, kwargs)
             return await recorder.acall(
@@ -218,7 +227,7 @@ def _wrap(
     else:
 
         def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
-            if is_nested(recorder):
+            if passes(args):
                 return original(*args, **kwargs)
             call = Routed(args, kwargs)
             return recorder.call(
@@ -274,3 +283,28 @@ def patched_all(
             )
         yield recorder
         recorder.finish()
+
+
+@contextmanager
+def rebound(swaps: Sequence[tuple[Any, Any]], *, outside: str) -> Iterator[None]:
+    """Replace each `(old, new)` wherever a module has imported it by name.
+
+    `from litellm import completion` copies the function into the importing module, where patching
+    `litellm.completion` does not reach. Modules of the package `outside` are left alone: they are
+    the implementation. On the way out every copy is put back, including one taken DURING the block
+    by a module first imported then."""
+
+    def swap(pairs: Sequence[tuple[Any, Any]]) -> None:
+        wanted = {id(old): new for old, new in pairs}
+        for name, module in list(sys.modules.items()):
+            if name.partition(".")[0] == outside or not isinstance(module, ModuleType):
+                continue
+            held = [(k, wanted[id(v)]) for k, v in list(vars(module).items()) if id(v) in wanted]
+            for attribute, replacement in held:
+                setattr(module, attribute, replacement)
+
+    swap(swaps)
+    try:
+        yield
+    finally:
+        swap([(new, old) for old, new in swaps])

@@ -112,11 +112,15 @@ class LLMTivo:
         """Intercept several methods onto ONE tape, preserving the real call order."""
         return patched_all(targets, self.recorder, build_request=build_request, codec=codec)
 
-    def langchain(self, *, local_tools: Iterable[str] = ()) -> AbstractContextManager[Recorder]:
+    def langchain(
+        self, *, local_tools: Iterable[str] = (), local_retrievers: Iterable[type | str] = ()
+    ) -> AbstractContextManager[Recorder]:
         """Intercept every LangChain, LangGraph and DeepAgents call."""
         from llmtivo.langchain import patched_langchain
 
-        return patched_langchain(self.recorder, local_tools=local_tools)
+        return patched_langchain(
+            self.recorder, local_tools=local_tools, local_retrievers=local_retrievers
+        )
 
     def litellm(self) -> AbstractContextManager[Recorder]:
         """Intercept every LiteLLM call."""
