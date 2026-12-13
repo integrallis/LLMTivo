@@ -25,7 +25,7 @@ import contextlib
 from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -35,6 +35,9 @@ from llmtivo.intercept import RequestBuilder, default_request, patched, patched_
 from llmtivo.modes import Mode
 from llmtivo.recorder import Recorder
 from llmtivo.store import CassetteStore, FileStore
+
+if TYPE_CHECKING:
+    from llmtivo.normalizers import Normalizer
 
 _MODE_KEY = pytest.StashKey[Mode]()
 _RECORDER_KEY = pytest.StashKey[Recorder]()
@@ -156,6 +159,13 @@ def llmtivo_redact() -> Callable[[str], str] | None:
     return None
 
 
+@pytest.fixture(scope="session")
+def llmtivo_normalizers() -> Iterable[Normalizer]:
+    """Override to name what differs on every run, such as today's date, so that it is not taken
+    for a changed prompt. See [llmtivo.normalizers]."""
+    return ()
+
+
 def _succeeded(report: Any) -> bool:
     """Whether the test ended as it was meant to, an expected failure included."""
     return report is not None and (report.passed or hasattr(report, "wasxfail"))
@@ -208,6 +218,7 @@ def llmtivo(
     request: pytest.FixtureRequest,
     llmtivo_store: CassetteStore,
     llmtivo_redact: Callable[[str], str] | None,
+    llmtivo_normalizers: Iterable[Normalizer],
 ) -> Iterator[LLMTivo]:
     """A recorder scoped to THIS test, keyed by its nodeid."""
     node = request.node
@@ -218,6 +229,7 @@ def llmtivo(
         mode=_mode_of(node),
         on_drift=lambda *a: drifts.append(a),
         redact=llmtivo_redact,
+        normalizers=llmtivo_normalizers,
         staged=True,
     )
     node.stash[_RECORDER_KEY] = recorder

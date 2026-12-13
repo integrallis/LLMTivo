@@ -26,10 +26,11 @@ import warnings
 from dataclasses import dataclass, field, fields
 from typing import Any
 
+from llmtivo.shelf import Shelf
 from llmtivo.store import PARTIAL, CassetteStore
 
 #: Written on every interaction. Bumped when the on-disk record shape changes incompatibly.
-SCHEMA = 2
+SCHEMA = 3
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -80,24 +81,33 @@ class Interaction:
     #: Which [fingerprint][llmtivo.keys] algorithm made `fingerprint`.
     fp: int = 1
 
-    def to_line(self) -> str:
-        """Raises `TypeError` for a response that is not JSON: a codec's job, not `repr`'s."""
+    def to_line(self, shelf: Shelf | None = None) -> str:
+        """Raises `TypeError` for a response that is not JSON: a codec's job, not `repr`'s.
+
+        With a `shelf`, what earlier lines of the tape already hold is referred to, not repeated."""
         data = {f.name: getattr(self, f.name) for f in fields(self)}
         if self.error is None:
             del data["error"]
+        if shelf is not None:
+            data["request"], data["shelf"] = shelf.pack(self.request)
+            data["schema"] = SCHEMA
         return json.dumps(data, separators=(",", ":"), sort_keys=True)
 
     @staticmethod
     def from_line(line: str) -> Interaction:
         """One line of a tape. Refuses a format newer than this version understands."""
-        data = json.loads(line)
-        if data.get("schema", 1) > SCHEMA:
-            raise UnsupportedTape(
-                f"this tape uses format {data['schema']} and this llmtivo reads up to {SCHEMA} — "
-                f"upgrade llmtivo"
-            )
-        known = {f.name for f in fields(Interaction)}
-        return Interaction(**{k: v for k, v in data.items() if k in known})
+        return _from_data(json.loads(line), Shelf())
+
+
+def _from_data(data: dict[str, Any], shelf: Shelf) -> Interaction:
+    if data.get("schema", 1) > SCHEMA:
+        raise UnsupportedTape(
+            f"this tape uses format {data['schema']} and this llmtivo reads up to {SCHEMA} — "
+            f"upgrade llmtivo"
+        )
+    known = {f.name for f in fields(Interaction)}
+    item = {k: v for k, v in data.items() if k in known}
+    return Interaction(**{**item, "request": shelf.unpack(item["request"], data.get("shelf", {}))})
 
 
 class Cassette:
@@ -115,6 +125,9 @@ class Cassette:
         self.name = test_id_to_name(test_id)
         self.staged = staged
         self._loaded: list[Interaction] | None = None
+        #: What the lines written or read so far define.
+        self._shelf = Shelf()
+        self._compacted = True
         #: The tape's lines before this run wrote to it. None until it does.
         self._before: list[str] | None = None
         #: The name reads and writes go to.
@@ -134,7 +147,9 @@ class Cassette:
     def load(self) -> list[Interaction]:
         """Every interaction in recorded order (cached — a cassette is immutable while replaying)."""
         if self._loaded is None:
-            self._loaded = [Interaction.from_line(x) for x in self.store.read_lines(self._active)]
+            self._shelf = Shelf()
+            lines = self.store.read_lines(self._active)
+            self._loaded = [_from_data(json.loads(line), self._shelf) for line in lines]
         return self._loaded
 
     def __len__(self) -> int:
@@ -166,9 +181,15 @@ class Cassette:
 
     def append(self, interaction: Interaction) -> None:
         """Append one interaction, durably — a crashed recording keeps everything already written."""
-        line = interaction.to_line()  # first: a response that cannot be written must change nothing
-        self._begin(keep=True)
-        self.store.append_line(self._active, line)
+        try:
+            # first: a response that cannot be written must change nothing
+            line = interaction.to_line(self._shelf)
+            self._begin(keep=True)
+            self.store.append_line(self._active, line)
+        except BaseException:
+            self._shelf = Shelf()  # it may say the tape defines what was never written
+            raise
+        self._compacted = False
         if self._loaded is not None:
             self._loaded.append(interaction)
 
@@ -177,6 +198,7 @@ class Cassette:
         self._begin(keep=False)
         self.store.delete(self._active)
         self._loaded = []
+        self._shelf = Shelf()
         for interaction in interactions:
             self.append(interaction)
 
@@ -185,8 +207,10 @@ class Cassette:
         self.rewrite([])
 
     def compact(self) -> None:
-        """Rewrite the tape as compactly as the store can."""
-        self.store.compact(self._active)
+        """Rewrite the tape as compactly as the store can, if anything was added since last time."""
+        if not self._compacted:
+            self.store.compact(self._active)
+            self._compacted = True
 
     def commit(self) -> None:
         """Put a staged recording in place of the tape. An empty one means the test stopped calling."""
@@ -208,7 +232,7 @@ class Cassette:
         if self._source == self._active:  # written in place, so the old lines have to go back
             for line in self._before:
                 self.store.append_line(self._active, line)
-            self.compact()
+            self.store.compact(self._active)
         self._settle(self._source)
 
     def _note_former(self) -> None:
@@ -235,6 +259,8 @@ class Cassette:
     def _settle(self, name: str) -> None:
         self._active = self._source = name
         self._before = self._loaded = None
+        self._shelf = Shelf()
+        self._compacted = True
 
     # ---- inspection ----------------------------------------------------------------------
 

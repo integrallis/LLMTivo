@@ -19,6 +19,7 @@ import enum
 import importlib
 import sys
 import uuid
+from array import array
 from collections.abc import Callable
 from typing import Any
 
@@ -31,6 +32,13 @@ _MESSAGE_TAG = "__lc_class__"
 
 #: LangGraph's `Command` — what a STATE-MUTATING tool returns instead of a value.
 _COMMAND_TAG = "__lg_command__"
+
+
+#: The kind of a list of floats stored as binary float32.
+FLOATS = "f32"
+
+#: Fewer floats than this are as short as text, and easier to read.
+_FEW = 16
 
 
 class UnrecordableResponse(TypeError):
@@ -117,7 +125,7 @@ def encode(value: Any) -> Any:
     if value is None or type(value) in (str, int, float, bool):
         return value
     if type(value) is list:
-        return [encode(v) for v in value]
+        return _encode_floats(value) or [encode(v) for v in value]
     if type(value) is dict:
         return _encode_dict(value)
     for encoder in (_encode_builtin, _encode_framework, _encode_object):
@@ -125,6 +133,25 @@ def encode(value: Any) -> Any:
         if encoded is not None:
             return encoded
     raise UnrecordableResponse(f"a {path_of(type(value))} cannot be rebuilt from a tape")
+
+
+def _encode_floats(value: list[Any]) -> dict[str, Any] | None:
+    """An embedding in under half the space — when float32 holds every number in it EXACTLY.
+
+    Hosted models compute in float32, so it nearly always does. A local model may not."""
+    if len(value) < _FEW or not all(type(v) is float for v in value):
+        return None
+    packed = array("f", value)
+    if packed.tolist() != value:  # also when there is a NaN, which equals nothing
+        return None
+    return {TAG: FLOATS, "base64": base64.b64encode(_little(packed).tobytes()).decode("ascii")}
+
+
+def _little(floats: array[float]) -> array[float]:
+    """The same bytes on every machine."""
+    if sys.byteorder == "big":  # pragma: no cover - no such machine in CI
+        floats.byteswap()
+    return floats
 
 
 def _encode_dict(value: dict[Any, Any]) -> dict[str, Any]:
@@ -238,6 +265,8 @@ def _decode_tagged(payload: dict[str, Any]) -> Any:
     if kind in ("bytes", "bytearray"):
         raw = base64.b64decode(payload["base64"])
         return raw if kind == "bytes" else bytearray(raw)
+    if kind == FLOATS:
+        return _little(array("f", base64.b64decode(payload["base64"]))).tolist()
     if kind in _TEXTUAL:
         return _TEXTUAL[kind][2](payload["text"])
     if kind == "numpy":

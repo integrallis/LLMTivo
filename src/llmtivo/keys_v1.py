@@ -58,9 +58,14 @@ def stable(value: Any) -> Any:
     return str(value)
 
 
-def digest(material: dict[str, Any]) -> str:
-    blob = json.dumps(material, separators=(",", ":"), sort_keys=True)
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:WIDTH]
+def compact(value: Any) -> bytes:
+    """`value` as JSON, spelled the one way that is digested."""
+    return json.dumps(value, separators=(",", ":"), sort_keys=True).encode("utf-8")
+
+
+def digest_of(blob: bytes) -> str:
+    """The fingerprint of some rendered JSON."""
+    return hashlib.sha256(blob).hexdigest()[:WIDTH]
 
 
 def messages_v1(request: dict[str, Any]) -> list[dict[str, str]]:
@@ -108,4 +113,4 @@ def fingerprint_v1(request: dict[str, Any]) -> str:
         material["tool"] = str(request.get("tool", ""))
         material["args"] = stable(request.get("args"))
         material["kwargs"] = stable(request.get("kwargs"))
-    return digest(material)
+    return digest_of(compact(material))

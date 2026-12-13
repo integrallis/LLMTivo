@@ -90,6 +90,31 @@ class CassetteStore(Protocol):
         ...
 
 
+#: How much of a file to hand the decompressor at once.
+_SLICE = 1 << 16
+
+
+def _decompress(blob: bytes) -> tuple[bytes, bool]:
+    """Every frame of `blob`, and whether the last one was cut short. Of that one, whole lines.
+
+    An appended cassette has a frame per interaction. What follows a frame is handed back by the
+    decompressor as a copy, so it is fed in slices rather than everything that is left."""
+    done: list[bytes] = []
+    at = 0
+    while at < len(blob):
+        frame = zstd.ZstdDecompressor().decompressobj()
+        text: list[bytes] = []
+        while not frame.eof and at < len(blob):
+            piece = blob[at : at + _SLICE]
+            text.append(frame.decompress(piece))
+            at += len(piece) - len(frame.unused_data)
+        if not frame.eof:
+            cut = b"".join(text)
+            return b"".join([*done, cut[: cut.rfind(b"\n") + 1]]), True
+        done += text
+    return b"".join(done), False
+
+
 class FileStore:
     """The default store: one `<name>.jsonl.zst` per cassette under `root`."""
 
@@ -115,14 +140,8 @@ class FileStore:
         path = self._path(name)
         if not path.is_file():
             return []
-        rest, text, torn = path.read_bytes(), b"", False
-        while rest and not torn:
-            # one frame at a time: an appended cassette is N of them, one per interaction
-            frame = zstd.ZstdDecompressor().decompressobj()
-            data = frame.decompress(rest)
-            torn, rest = not frame.eof, frame.unused_data
-            text += data[: data.rfind(b"\n") + 1] if torn else data
-        lines = [line for line in text.decode("utf-8").split("\n") if line.strip()]
+        data, torn = _decompress(path.read_bytes())
+        lines = [line for line in data.decode("utf-8").split("\n") if line.strip()]
         self._torn.pop(name, None)
         if torn:
             self._torn[name] = lines
