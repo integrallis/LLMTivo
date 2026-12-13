@@ -34,6 +34,7 @@ from llmtivo.guard import NetworkBlocked, blocked_network
 from llmtivo.intercept import RequestBuilder, default_request, patched, patched_all
 from llmtivo.modes import Mode
 from llmtivo.recorder import Recorder
+from llmtivo.reporting import Prices, Report, parse_prices
 from llmtivo.store import CassetteStore, FileStore
 
 if TYPE_CHECKING:
@@ -41,6 +42,8 @@ if TYPE_CHECKING:
 
 _MODE_KEY = pytest.StashKey[Mode]()
 _RECORDER_KEY = pytest.StashKey[Recorder]()
+_REPORT_KEY = pytest.StashKey[Report]()
+_PRICES_KEY = pytest.StashKey[Prices]()
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -64,15 +67,45 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default="tests/cassettes",
         help="where cassettes live (default: tests/cassettes)",
     )
+    group.addoption(
+        "--llmtivo-strict",
+        action="store_true",
+        default=False,
+        help="fail a test that passes without reaching everything on its tape",
+    )
+    group.addoption(
+        "--llmtivo-prune",
+        action="store",
+        nargs="?",
+        const="list",
+        choices=["list", "delete"],
+        help="instead of running tests, list (or delete) the tapes that belong to none of them",
+    )
+    parser.addini("llmtivo_strict", "the default for --llmtivo-strict", type="bool", default=False)
+    parser.addini(
+        "llmtivo_prices",
+        "dollars per million tokens, one `model = input / output` per line, to report cost",
+        type="linelist",
+    )
 
 
 def pytest_configure(config: pytest.Config) -> None:
     config.stash[_MODE_KEY] = Mode(str(config.getoption("--llmtivo")).replace("-", "_"))
+    config.stash[_REPORT_KEY] = Report()
+    try:
+        config.stash[_PRICES_KEY] = parse_prices(config.getini("llmtivo_prices"))
+    except ValueError as error:
+        raise pytest.UsageError(str(error)) from None
     config.addinivalue_line(
         "markers",
-        "llmtivo(mode, allow_violations=False): override the LLMTivo mode for one test; "
-        "allow_violations lets a test that EXPECTS a miss, a drift or a blocked call pass",
+        "llmtivo(mode, allow_violations=False, allow_unplayed=False): override the LLMTivo mode "
+        "for one test; allow_violations lets a test that EXPECTS a miss, a drift or a blocked call "
+        "pass; allow_unplayed exempts one from --llmtivo-strict",
     )
+    if config.getoption("--llmtivo-prune"):
+        from llmtivo.pruning import Pruner
+
+        config.pluginmanager.register(Pruner(config), "llmtivo-pruner")
 
 
 class LLMTivo:
@@ -213,15 +246,37 @@ def _guarding(recorder: Recorder, config: pytest.Config) -> AbstractContextManag
     return blocked_network(_allowed_hosts(config), on_block=on_block)
 
 
+def _allows(node: pytest.Item, what: str) -> bool:
+    marker = node.get_closest_marker("llmtivo")
+    return marker is not None and bool(marker.kwargs.get(what, False))
+
+
+def _note_unplayed(node: pytest.Item, recorder: Recorder) -> None:
+    """Say that the tape is longer than the code, or fail for it when asked to."""
+    if not _succeeded(getattr(node, "rep_call", None)) or not recorder.unplayed:
+        return
+    said = (
+        f"{recorder.unplayed} recorded interaction(s) were never reached — the tape is "
+        f"longer than the code; re-record this test"
+    )
+    node.add_report_section("teardown", "llmtivo", said)
+    strict = node.config.getoption("--llmtivo-strict") or node.config.getini("llmtivo_strict")
+    if strict and not _allows(node, "allow_unplayed"):
+        pytest.fail(said, pytrace=False)
+
+
 def _fail_if_swallowed(node: pytest.Item, violations: list[Exception]) -> None:
     """Fail a test that passed although something in it was refused.
 
     An application's own `except Exception` (a retry, a fallback) swallows a miss as readily as a
     provider error, and the test then passes having been answered by nothing."""
     report = getattr(node, "rep_call", None)
-    marker = node.get_closest_marker("llmtivo")
-    allowed = marker is not None and marker.kwargs.get("allow_violations", False)
-    if violations and not allowed and report is not None and report.passed:
+    if (
+        violations
+        and not _allows(node, "allow_violations")
+        and report is not None
+        and report.passed
+    ):
         pytest.fail(
             "the test passed, but these were raised during it and swallowed:\n"
             + "\n".join(f"  {type(v).__name__}: {v}" for v in violations),
@@ -252,13 +307,6 @@ def llmtivo(
     with _guarding(recorder, request.config):
         yield LLMTivo(recorder)
 
-    if _succeeded(getattr(node, "rep_call", None)) and recorder.unplayed:
-        node.add_report_section(
-            "teardown",
-            "llmtivo",
-            f"{recorder.unplayed} recorded interaction(s) were never reached — the tape is "
-            f"longer than the code; re-record this test",
-        )
     if drifts:
         # a re-recorded call is a real event: it cost money and the tape changed under you
         node.add_report_section(
@@ -267,6 +315,7 @@ def llmtivo(
             f"{len(drifts)} stale interaction(s) re-recorded — commit the cassette",
         )
     _fail_if_swallowed(node, recorder.violations)
+    _note_unplayed(node, recorder)
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
@@ -276,6 +325,9 @@ def pytest_runtest_teardown(item: pytest.Item) -> Generator[None, None, None]:
     Until here nothing has touched the committed tape. A test that failed, was skipped, never
     reported at all (Ctrl-C), or could not clean up after itself leaves it exactly as it was."""
     recorder = item.stash.get(_RECORDER_KEY, None)
+    if recorder is not None:
+        passed = _succeeded(getattr(item, "rep_call", None))
+        item.config.stash[_REPORT_KEY].add(item.nodeid, recorder, passed=passed)
     try:
         yield
     except BaseException:
@@ -297,11 +349,30 @@ def pytest_runtest_makereport(item: Any, call: Any) -> Generator[None, Any, None
     setattr(item, f"rep_{call.when}", outcome.get_result())
 
 
+def pytest_sessionfinish(session: pytest.Session) -> None:
+    """Under `pytest-xdist`, send this process's totals to the one that prints them."""
+    output = getattr(session.config, "workeroutput", None)
+    if output is not None:
+        output["llmtivo"] = session.config.stash[_REPORT_KEY].data()
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_testnodedown(node: Any, error: Any) -> None:
+    """Add up the totals of a finished `pytest-xdist` worker."""
+    if data := getattr(node, "workeroutput", {}).get("llmtivo"):
+        node.config.stash[_REPORT_KEY].merge(data)
+
+
 def pytest_terminal_summary(terminalreporter: Any, exitstatus: int, config: pytest.Config) -> None:
-    """One line saying what the run cost — silence here is how a billing suite hides."""
+    """What the run cost, and what is wrong with its tapes — silence here is how a billing suite
+    hides."""
     mode = config.stash.get(_MODE_KEY, None)
     if mode is None or mode is Mode.OFF:
         return
+    report = config.stash[_REPORT_KEY]
     terminalreporter.write_sep(
         "-", f"llmtivo: mode={mode.value} dir={config.getoption('--llmtivo-dir')}"
     )
+    terminalreporter.write_line(report.headline())
+    for line in report.details(config.stash[_PRICES_KEY]):
+        terminalreporter.write_line(line)

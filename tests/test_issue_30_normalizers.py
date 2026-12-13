@@ -10,6 +10,8 @@ from notes import Notes
 from llmtivo import FingerprintDrift, MemoryStore, Mode, Recorder
 from llmtivo.normalizers import ISO_DATES, PYTEST_TMP, UUIDS, Normalizers
 
+pytest_plugins = ["pytester"]
+
 
 @pytest.fixture
 def notes(tmp_path):
