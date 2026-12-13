@@ -91,7 +91,7 @@ class Interaction:
         if shelf is not None:
             data["request"], data["shelf"] = shelf.pack(self.request)
             data["schema"] = SCHEMA
-        return json.dumps(data, separators=(",", ":"), sort_keys=True)
+        return json.dumps(data, separators=(",", ":"))  # in the order the provider sent
 
     @staticmethod
     def from_line(line: str) -> Interaction:
