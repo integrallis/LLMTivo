@@ -256,7 +256,7 @@ class Recorder:
             if self._is_local_tool(request):
                 # RUN it. The ordinal is already consumed so the sequence stays aligned, but the
                 # side effect must actually happen or everything downstream is built on a lie.
-                return perform()
+                return await perform()
             return codec.decode(decision.replay)
 
         started = time.perf_counter()

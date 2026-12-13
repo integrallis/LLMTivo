@@ -20,6 +20,8 @@ Both still take an ordinal, so one sequence keeps model and tool in real order e
 
 from __future__ import annotations
 
+import asyncio
+
 from llmtivo.recorder import Mode, Recorder
 from llmtivo.store import MemoryStore
 
@@ -48,6 +50,34 @@ def test_a_local_tool_PERFORMS_on_replay_instead_of_being_served(tmp_path):
     out = replay.call({"tool": "write_file", "args": {"p": "x"}}, perform)
     assert ran == [1, 1], "the local tool was served from tape; its side effect never happened"
     assert out == "did the work"
+
+
+def test_async_replay_awaits_only_the_local_tool():
+    store = MemoryStore()
+    ran: list[str] = []
+    local = {"tool": "write_file", "args": {"p": "x"}}
+    remote = {"tool": "web_search", "args": {"q": "x"}}
+
+    async def perform_local() -> str:
+        ran.append("local")
+        return "written"
+
+    async def perform_remote() -> str:
+        ran.append("remote")
+        return "recorded result"
+
+    async def record_and_replay() -> None:
+        recorder = Recorder(store, "async-tool", mode=Mode.RECORD)
+        await recorder.acall(local, perform_local)
+        await recorder.acall(remote, perform_remote)
+
+        replay = Recorder(store, "async-tool", mode=Mode.REPLAY)
+        replay.local_tools = {"write_file"}
+        assert await replay.acall(local, perform_local) == "written"
+        assert await replay.acall(remote, perform_remote) == "recorded result"
+
+    asyncio.run(record_and_replay())
+    assert ran == ["local", "remote", "local"]
 
 
 def test_a_NETWORK_tool_is_still_served_from_tape(tmp_path):
