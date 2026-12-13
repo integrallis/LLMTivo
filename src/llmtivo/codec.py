@@ -174,6 +174,11 @@ def _encode_builtin(value: Any) -> Any:
         return {TAG: _address(value), "enum": value.name}
     if kind.__module__ == "numpy" and hasattr(value, "tolist") and hasattr(value, "dtype"):
         return {TAG: "numpy", "dtype": str(value.dtype), "data": encode(value.tolist())}
+    if isinstance(value, Exception):  # handed back rather than raised: `return_exceptions=True`
+        return {
+            TAG: "exception",
+            "error": importlib.import_module("llmtivo.errors").encode_error(value),
+        }
     return None
 
 
@@ -272,6 +277,8 @@ def _decode_tagged(payload: dict[str, Any]) -> Any:
     if kind == "numpy":
         numpy = importlib.import_module("numpy")
         return numpy.array(decode(payload["data"]), dtype=payload["dtype"])[()]
+    if kind == "exception":
+        return importlib.import_module("llmtivo.errors").decode_error(payload["error"])
     if kind == "send":
         return importlib.import_module("langgraph.types").Send(
             payload["node"], decode(payload["arg"])

@@ -101,10 +101,12 @@ integration = [
     "langchain-google-genai",
     "langchain-litellm",
     "langchain-mcp-adapters",
+    "langchain-ollama",
     "langchain-openai",
     "langchain-tavily",
     "langgraph",
     "litellm",
+    "numpy",  # what LangChain's in-memory vector store computes with
     "mcp<2",  # the test server uses FastMCP, which 2.x moved
     "python-dotenv",
     "uvloop; sys_platform != 'win32'",

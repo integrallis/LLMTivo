@@ -34,13 +34,13 @@ Replaying a call, callbacks included, is [llmtivo.langchain_replay].
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from typing import Any
 
 from llmtivo.codec import AUTO
-from llmtivo.intercept import Seam, first_of, patched, patched_all
+from llmtivo.intercept import RequestBuilder, Seam, first_of, patched, patched_all
 from llmtivo.keys import NOT_ASKED, DescribedRequest
-from llmtivo.langchain_replay import ChatSeam, ChatStreamSeam
+from llmtivo.langchain_replay import ChatSeam, ChatStreamSeam, TextSeam, TextStreamSeam
 from llmtivo.recorder import Recorder  # noqa: TC001 - part of the public signatures
 
 #: The tool entry points, both defined on `BaseTool`. `run`/`arun` are deliberately absent:
@@ -54,6 +54,23 @@ _TOOL_METHODS = ("invoke", "ainvoke")
 #: to be patched. `embed_query` delegates to `embed_documents` in the common implementation, which is
 #: why interception is re-entrancy-guarded rather than restricted to one layer.
 _EMBEDDING_METHODS = ("embed_documents", "embed_query", "aembed_documents", "aembed_query")
+
+#: The reranker entry points, overridden by each implementation like the embedding ones.
+_RERANKER_METHODS = ("compress_documents", "acompress_documents")
+
+#: The retriever entry points. Implementations supply `_get_relevant_documents` underneath.
+_RETRIEVER_METHODS = ("invoke", "ainvoke")
+
+#: Text-completion models. `batch` is here, unlike a chat model's: it sends all its prompts in one
+#: request instead of going through `invoke`.
+_LLM_METHODS: dict[str, type[Seam]] = {
+    "invoke": TextSeam,
+    "ainvoke": TextSeam,
+    "batch": TextSeam,
+    "abatch": TextSeam,
+    "stream": TextStreamSeam,
+    "astream": TextStreamSeam,
+}
 
 #: Translates LangChain messages to and from the JSON on the tape.
 MESSAGE_CODEC = AUTO
@@ -146,19 +163,81 @@ def embedding_request(
     }
 
 
-def _embedding_classes(root: type) -> Iterator[type]:
+def llm_batch_request(
+    instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    """The request dict for `BaseLLM.batch`, which sends its prompts as ONE call."""
+    prompts = args[0] if args else kwargs.get("inputs") or []
+    rest = {k: v for k, v in kwargs.items() if k not in ("inputs", "return_exceptions")}
+    request = langchain_request(instance, (), rest)
+    request["batch"] = [p.to_string() if hasattr(p, "to_string") else p for p in prompts]
+    return request
+
+
+def retriever_request(
+    instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    """The request dict for a retriever: which one, how it searches, and what for."""
+    given = {k: v for k, v in kwargs.items() if k not in ("input", "config") and k not in NOT_ASKED}
+    return {
+        "retriever": type(instance).__name__,
+        "query": args[0] if args else kwargs.get("input"),
+        "search_type": getattr(instance, "search_type", None),
+        "search_kwargs": getattr(instance, "search_kwargs", None),
+        **given,
+    }
+
+
+def reranker_request(
+    instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    """The request dict for a reranker. A document's id is left out: an in-memory index makes new
+    ones every run."""
+    given = dict(zip(("documents", "query"), args, strict=False)) | kwargs
+    return {
+        "reranker": type(instance).__name__,
+        "model": first_of(instance, "model", "model_name"),
+        "query": given.get("query"),
+        "documents": [
+            {"page_content": d.page_content, "metadata": d.metadata}
+            for d in given.get("documents") or []
+        ],
+    }
+
+
+class _LocalSeam(Seam):
+    """Leaves alone the retrievers and rerankers the caller says are cheap and deterministic."""
+
+    def __init__(self, local: Iterable[type | str]) -> None:
+        local = list(local)
+        self._names = {item for item in local if isinstance(item, str)}
+        self._classes = tuple(item for item in local if isinstance(item, type))
+
+    def ignores(self, instance: Any) -> bool:
+        """Whether this one was named, by its class or a base of it."""
+        named = {cls.__name__ for cls in type(instance).__mro__}
+        return isinstance(instance, self._classes) or not self._names.isdisjoint(named)
+
+
+def _subclasses(root: type) -> Iterator[type]:
     """Every loaded implementation under `root`, depth-first."""
     for sub in root.__subclasses__():
         yield sub
-        yield from _embedding_classes(sub)
+        yield from _subclasses(sub)
 
 
 @contextlib.contextmanager
-def _patched_embeddings(recorder: Recorder, stack: contextlib.ExitStack) -> Iterator[None]:
-    """Intercept every `Embeddings` implementation, including ones imported LATER.
+def _patched_overrides(
+    base: type,
+    methods: Sequence[str],
+    recorder: Recorder,
+    build_request: RequestBuilder,
+    seam: Seam,
+) -> Iterator[None]:
+    """Intercept methods that every implementation of `base` OVERRIDES, ones imported later included.
 
-    The methods are overridden rather than inherited — unlike `BaseChatModel.invoke` — so the
-    abstract base is not the seam and each implementation has to be patched.
+    Unlike `BaseChatModel.invoke`, which is inherited, so the abstract base is not the seam and each
+    implementation has to be patched.
 
     Walking `__subclasses__()` alone is not enough. Providers are imported lazily on purpose
     (`from langchain_openai import OpenAIEmbeddings` inside the function that embeds, so importing
@@ -167,47 +246,45 @@ def _patched_embeddings(recorder: Recorder, stack: contextlib.ExitStack) -> Iter
     subclass CREATION is hooked for the duration too, and a class defined during the block is
     patched as it appears.
     """
-    try:
-        from langchain_core.embeddings import Embeddings
-    except ImportError:  # pragma: no cover - embeddings are optional
-        yield
-        return
+    previous = base.__dict__.get("__init_subclass__")
 
-    def intercept(cls: type) -> None:
-        for name in _EMBEDDING_METHODS:
-            attr = cls.__dict__.get(name)
-            if attr is not None and not getattr(attr, "__llmtivo_patched__", False):
-                stack.enter_context(
-                    patched(
-                        cls,
-                        name,
-                        recorder,
-                        build_request=embedding_request,
-                        codec=MESSAGE_CODEC,
-                        _finish=False,
+    with contextlib.ExitStack() as stack:
+
+        def intercept(cls: type) -> None:
+            for name in methods:
+                attr = cls.__dict__.get(name)
+                if attr is not None and not getattr(attr, "__llmtivo_patched__", False):
+                    stack.enter_context(
+                        patched(
+                            cls,
+                            name,
+                            recorder,
+                            build_request=build_request,
+                            codec=MESSAGE_CODEC,
+                            seam=seam,
+                            _finish=False,
+                        )
                     )
-                )
 
-    for cls in [Embeddings, *_embedding_classes(Embeddings)]:
-        intercept(cls)
+        def on_new_subclass(cls: type, /, **kwargs: Any) -> None:
+            if previous is not None:
+                previous.__func__(cls, **kwargs)
+            else:
+                super(base, cls).__init_subclass__(**kwargs)  # type: ignore[arg-type]
+            intercept(cls)
 
-    previous = Embeddings.__dict__.get("__init_subclass__")
-
-    def on_new_subclass(cls: type, /, **kwargs: Any) -> None:
-        if previous is not None:
-            previous.__func__(cls, **kwargs)
-        intercept(cls)
-
-    # setattr, not assignment: `__init_subclass__` is an implicit classmethod slot and a direct
-    # assignment is not expressible in the type system
-    setattr(Embeddings, "__init_subclass__", classmethod(on_new_subclass))  # noqa: B010
-    try:
-        yield
-    finally:
-        if previous is not None:
-            setattr(Embeddings, "__init_subclass__", previous)  # noqa: B010
-        else:
-            delattr(Embeddings, "__init_subclass__")
+        for cls in [base, *_subclasses(base)]:
+            intercept(cls)
+        # setattr, not assignment: `__init_subclass__` is an implicit classmethod slot and a direct
+        # assignment is not expressible in the type system
+        setattr(base, "__init_subclass__", classmethod(on_new_subclass))  # noqa: B010
+        try:
+            yield
+        finally:
+            if previous is not None:
+                setattr(base, "__init_subclass__", previous)  # noqa: B010
+            else:
+                delattr(base, "__init_subclass__")
 
 
 #: The public entry points, all four defined on `BaseChatModel` itself. `batch` is deliberately
@@ -230,9 +307,68 @@ def chat_targets(cls: Any) -> list[tuple[Any, ...]]:
     ]
 
 
+def _other_targets(retrievers: Seam) -> Iterator[tuple[Any, ...]]:
+    """What else LangChain runs that is paid for or can change: tools, retrievers, text models.
+
+    Each is optional, so that an old or partial `langchain_core` still has its chat models covered.
+    """
+    # Tool EXECUTIONS go on the same tape. The model saying "call search" is recorded as `tool_calls`
+    # on the message, but the framework then actually RUNS that tool, and that is not a model call —
+    # it never reaches the chat-model seam. A tool that hits an API is billed and non-deterministic
+    # on every replay, and its result feeds the next prompt, so a drifting tool invalidates the tape
+    # of a model that behaved identically. One ordinal sequence keeps model and tool in real order.
+    with contextlib.suppress(ImportError):
+        from langchain_core.tools import BaseTool
+
+        for name in _TOOL_METHODS:
+            yield BaseTool, name, tool_request
+    # A live index can return other documents than it did, and those are the next prompt. A
+    # retriever used AS a tool is part of that tool's call, so it is on the tape once.
+    with contextlib.suppress(ImportError):
+        from langchain_core.retrievers import BaseRetriever
+
+        for name in _RETRIEVER_METHODS:
+            yield BaseRetriever, name, retriever_request, retrievers
+    with contextlib.suppress(ImportError):
+        from langchain_core.language_models import BaseLLM
+
+        for name, seam in _LLM_METHODS.items():
+            build = llm_batch_request if name.endswith("batch") else langchain_request
+            yield BaseLLM, name, build, seam()
+
+
 @contextlib.contextmanager
-def patched_langchain(recorder: Recorder, *, local_tools: Iterable[str] = ()) -> Iterator[Recorder]:
-    """Route every LangChain chat-model call through `recorder`, on ONE tape.
+def _patched_implementations(recorder: Recorder, rerankers: Seam) -> Iterator[None]:
+    """Intercept embeddings and rerankers, whose implementations override the public methods."""
+    with contextlib.ExitStack() as stack:
+        with contextlib.suppress(ImportError):
+            from langchain_core.embeddings import Embeddings
+
+            stack.enter_context(
+                _patched_overrides(
+                    Embeddings, _EMBEDDING_METHODS, recorder, embedding_request, Seam()
+                )
+            )
+        with contextlib.suppress(ImportError):
+            from langchain_core.documents import BaseDocumentCompressor
+
+            stack.enter_context(
+                _patched_overrides(
+                    BaseDocumentCompressor, _RERANKER_METHODS, recorder, reranker_request, rerankers
+                )
+            )
+        yield
+
+
+@contextlib.contextmanager
+def patched_langchain(
+    recorder: Recorder,
+    *,
+    local_tools: Iterable[str] = (),
+    local_retrievers: Iterable[type | str] = (),
+) -> Iterator[Recorder]:
+    """Route every LangChain model, tool, retriever and reranker call through `recorder`, on ONE
+    tape.
 
     Patches `BaseChatModel` itself, so a model constructed INSIDE the code under test is covered
     too — which is the normal case for a graph that builds its own nodes, and something a per-
@@ -249,29 +385,18 @@ def patched_langchain(recorder: Recorder, *, local_tools: Iterable[str] = ()) ->
             "llmtivo.intercept.patched to name the client yourself"
         ) from exc
 
-    targets = chat_targets(BaseChatModel)
-
-    # Tool EXECUTIONS go on the same tape. The model saying "call search" is recorded as `tool_calls`
-    # on the message, but the framework then actually RUNS that tool, and that is not a model call —
-    # it never reaches the chat-model seam. A tool that hits an API is billed and non-deterministic
-    # on every replay, and its result feeds the next prompt, so a drifting tool invalidates the tape
-    # of a model that behaved identically. One ordinal sequence keeps model and tool in real order.
-    with contextlib.suppress(ImportError):
-        from langchain_core.tools import BaseTool
-
-        targets += [
-            (BaseTool, name, tool_request) for name in _TOOL_METHODS if hasattr(BaseTool, name)
-        ]
-
     # Tools whose EFFECT is the point run on replay instead of being served. A recorded
     # "Updated file …" is a string, not a file: taping a local write left the sandbox empty, the
     # pass that asks the disk fired a nudge that exists in no recording, and the tape could never
     # replay. Network tools stay taped — that is what the tape is for.
     recorder.local_tools = set(local_tools)
 
-    with contextlib.ExitStack() as stack:
-        stack.enter_context(_patched_embeddings(recorder, stack))
-        rec = stack.enter_context(
-            patched_all(targets, recorder, build_request=langchain_request, codec=MESSAGE_CODEC)
-        )
-        yield rec
+    # A local index is cheap and gives the same answer every time, so it can stay out of this
+    # altogether. The embeddings it asks for are still recorded, in their own right.
+    local = _LocalSeam(local_retrievers)
+    targets = [*chat_targets(BaseChatModel), *_other_targets(local)]
+    with (
+        _patched_implementations(recorder, local),
+        patched_all(targets, recorder, build_request=langchain_request, codec=MESSAGE_CODEC),
+    ):
+        yield recorder

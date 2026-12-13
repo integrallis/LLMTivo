@@ -78,6 +78,15 @@ def requires(*env_names: str) -> None:
         pytest.fail(f"recording needs {', '.join(missing)} in .env — set it, or run in replay mode")
 
 
+#: Servers on this machine, for what no hosted key covers. Needed to record, never to replay:
+#:
+#:     ollama serve && ollama pull qwen2.5-coder:3b
+#:     docker run -p 8089:80 ghcr.io/huggingface/text-embeddings-inference:cpu-1.8 \
+#:         --model-id cross-encoder/ms-marco-MiniLM-L6-v2
+OLLAMA, OLLAMA_MODEL = "http://localhost:11434", "qwen2.5-coder:3b"
+RERANKER = "http://localhost:8089"
+
+
 @pytest.fixture(scope="session")
 def llmtivo_store(pytestconfig: pytest.Config) -> CassetteStore:
     """Integration tapes live beside these tests, not in the unit-test cassette directory."""
