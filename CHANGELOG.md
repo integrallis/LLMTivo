@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-13
+
 ### Upgrading
 
 - **Existing tapes still replay.** New recordings use a newer format that older versions of llmtivo
@@ -84,6 +86,14 @@ All notable changes to this project are documented here. The format follows
 - Secrets are redacted from responses as well as requests, under more variable names. (#20)
 - Different test ids never share a tape, however similar they look. (#21)
 - LangChain callbacks fire on replay, so token usage and LangGraph message streaming work. (#22)
+
+## [0.1.7] - 2026-08-23
+
+### Added
+
+- `Recorder.local_tools`, and `patched_langchain(recorder, local_tools=...)`, name the tools whose
+  effect is the point, such as writing a file. They run on replay instead of being answered from the
+  tape, and still take their place in the recorded order. Empty by default.
 
 ## [0.1.6] - 2026-08-21
 
