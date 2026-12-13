@@ -6,9 +6,57 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Upgrading
+
+- **Existing tapes still replay.** New recordings use a newer format that older versions of llmtivo
+  do not understand, and this version refuses tapes from a future one by name.
+- **Some tests that passed may now fail**, because they were passing without being answered: a
+  cassette miss or blocked network call the application swallowed now fails the test. Use
+  `@pytest.mark.llmtivo(allow_violations=True)` where that is intended.
+- A re-recorded tape gets a new file name ending in a short hash. The old file is still read until
+  then, and a warning says when it can be deleted.
+- `Cassette.get` and `Cassette.truncate_from` are gone; use `load` and `rewrite`.
+
+### Added
+
+- `llmtivo.langchain()` and `llmtivo.litellm()` on the pytest fixture, and `codec=` on `patch`,
+  `patch_all` and `call`.
+- The `llmtivo_redact` fixture, to rewrite text before it is stored.
+- `Recorder.violations`, `LegacyTapeWarning`, `UnrecordableResponse`, `UnsupportedTape` and
+  `ReplayedError`.
+
 ### Fixed
 
 - Await async local tools during replay so their side effects run and callers receive the result.
+  (#7)
+- Tapes carry a format and fingerprint version, so fingerprints can improve without breaking them.
+  (#1)
+- Concurrent async calls are each recorded, rather than all but the first being lost. (#2)
+- A stream that delegates to `invoke` is recorded once, and calls made between its chunks are
+  recorded. (#3)
+- LiteLLM embedding inputs and positional arguments are part of the fingerprint. (#4)
+- So are system prompts, tool calls and results, response schemas, Gemini contents and per-call model
+  overrides. (#5)
+- `prompt | model` chains fed from LangGraph state replay: message ids are not part of the question.
+  (#6)
+- A model call inside a local tool is served from the tape on replay instead of going live. (#8)
+- `patch` replays the type the client returned, and records calls that return a stream. (#9)
+- Tool results that are documents, pydantic models, dataclasses, tuples or bytes keep their types.
+  (#10)
+- Leaving a patch restores inherited, static and class methods exactly. (#11)
+- LiteLLM `stream=True` records and replays. (#12)
+- Direct `litellm` calls are recorded when `langchain-litellm` is installed. (#13)
+- The network guard is on whenever a run is replaying, `record-new` included. (#14)
+- It allows hosts by name, allows Unix sockets, names the host it stopped, covers uvloop, and nests.
+  (#15)
+- A miss swallowed by the application fails the test. (#16)
+- A failed or interrupted recording, or a failed teardown, no longer deletes or truncates the
+  committed tape. (#17)
+- A run healed by `replay-or-record` leaves a tape that replays. (#18)
+- Errors are recorded and raised again as the same type. (#19)
+- Secrets are redacted from responses as well as requests, under more variable names. (#20)
+- Different test ids never share a tape, however similar they look. (#21)
+- LangChain callbacks fire on replay, so token usage and LangGraph message streaming work. (#22)
 
 ## [0.1.6] - 2026-08-21
 

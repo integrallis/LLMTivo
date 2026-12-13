@@ -4,7 +4,7 @@
     pytest_plugins = ["llmtivo.plugin"]
 
     def test_the_build(llmtivo):
-        with llmtivo.patch(ChatAnthropic, "invoke"):
+        with llmtivo.langchain():
             assert build() == expected
 
     $ pytest                        # replay (the default — CI-safe, costs nothing)
@@ -22,21 +22,22 @@ something you ask for.
 from __future__ import annotations
 
 import contextlib
-import os
-from collections.abc import Generator, Iterator
+from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from llmtivo.guard import blocked_network
+from llmtivo.codec import AUTO, Codec
+from llmtivo.guard import NetworkBlocked, blocked_network
 from llmtivo.intercept import RequestBuilder, default_request, patched, patched_all
 from llmtivo.modes import Mode
 from llmtivo.recorder import Recorder
 from llmtivo.store import CassetteStore, FileStore
 
 _MODE_KEY = pytest.StashKey[Mode]()
+_RECORDER_KEY = pytest.StashKey[Recorder]()
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -64,7 +65,11 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 def pytest_configure(config: pytest.Config) -> None:
     config.stash[_MODE_KEY] = Mode(str(config.getoption("--llmtivo")).replace("-", "_"))
-    config.addinivalue_line("markers", "llmtivo(mode): override the LLMTivo mode for one test")
+    config.addinivalue_line(
+        "markers",
+        "llmtivo(mode, allow_violations=False): override the LLMTivo mode for one test; "
+        "allow_violations lets a test that EXPECTS a miss, a drift or a blocked call pass",
+    )
 
 
 class LLMTivo:
@@ -75,10 +80,12 @@ class LLMTivo:
 
     @property
     def mode(self) -> Mode:
+        """The mode this test actually runs in, once the tape's existence is taken into account."""
         return self.recorder.mode
 
     @property
     def stats(self) -> Any:
+        """What this test has replayed and recorded so far."""
         return self.recorder.stats
 
     def patch(
@@ -87,34 +94,47 @@ class LLMTivo:
         method: str = "invoke",
         *,
         build_request: RequestBuilder = default_request,
+        codec: Codec = AUTO,
     ) -> AbstractContextManager[Recorder]:
         """Intercept one method for the duration of a `with` block."""
-        return patched(target, method, self.recorder, build_request=build_request)
+        return patched(target, method, self.recorder, build_request=build_request, codec=codec)
 
     def patch_all(
-        self, targets: list[tuple[type, str]], *, build_request: RequestBuilder = default_request
+        self,
+        targets: list[tuple[type, str]],
+        *,
+        build_request: RequestBuilder = default_request,
+        codec: Codec = AUTO,
     ) -> AbstractContextManager[Recorder]:
         """Intercept several methods onto ONE tape, preserving the real call order."""
-        return patched_all(targets, self.recorder, build_request=build_request)
+        return patched_all(targets, self.recorder, build_request=build_request, codec=codec)
 
-    def call(self, request: dict[str, Any], perform: Any) -> Any:
+    def langchain(self, *, local_tools: Iterable[str] = ()) -> AbstractContextManager[Recorder]:
+        """Intercept every LangChain, LangGraph and DeepAgents call."""
+        from llmtivo.langchain import patched_langchain
+
+        return patched_langchain(self.recorder, local_tools=local_tools)
+
+    def litellm(self) -> AbstractContextManager[Recorder]:
+        """Intercept every LiteLLM call."""
+        from llmtivo.litellm import patched_litellm
+
+        return patched_litellm(self.recorder)
+
+    def call(self, request: dict[str, Any], perform: Any, *, codec: Codec = AUTO) -> Any:
         """Route one call by hand, when patching is not the right tool."""
-        return self.recorder.call(request, perform)
+        return self.recorder.call(request, perform, codec=codec)
 
 
-#: Env vars whose VALUES must never reach a committed cassette. Matched by suffix, so a provider
-#: variable this list has never heard of is still covered.
-_SECRET_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_PASSWORD")
-
-
-def _env_secrets() -> list[str]:
-    """The credential values present in this environment.
-
-    Key-NAME filtering catches `api_key=...`; it does nothing for a key interpolated into a prompt
-    or a URL, which is just text. Redacting the actual values covers both, and needs no
-    configuration to be right on the first run — the run that records the tape you commit.
-    """
-    return [v for k, v in os.environ.items() if k.upper().endswith(_SECRET_SUFFIXES) and v]
+#: Services that libraries report to or fetch data from in the background. Blocked like any other
+#: host, but a test does not FAIL for it: nothing here answers a model call.
+_BACKGROUND = (
+    "smith.langchain.com",
+    "posthog.com",
+    "sentry.io",
+    "githubusercontent.com",
+    "openaipublic.blob.core.windows.net",
+)
 
 
 def _allowed_hosts(config: pytest.Config) -> list[str]:
@@ -128,55 +148,118 @@ def llmtivo_store(pytestconfig: pytest.Config) -> CassetteStore:
     return FileStore(Path(str(pytestconfig.getoption("--llmtivo-dir"))))
 
 
-@pytest.fixture
-def llmtivo(request: pytest.FixtureRequest, llmtivo_store: CassetteStore) -> Iterator[LLMTivo]:
-    """A recorder scoped to THIS test, keyed by its nodeid."""
-    mode = request.config.stash[_MODE_KEY]
-    if (marker := request.node.get_closest_marker("llmtivo")) and marker.args:
-        mode = Mode(str(marker.args[0]).replace("-", "_"))
+@pytest.fixture(scope="session")
+def llmtivo_redact() -> Callable[[str], str] | None:
+    """Override to rewrite every string before it is written — personal data, internal names.
 
+    Requests are fingerprinted as rewritten, so it has to leave its own output alone."""
+    return None
+
+
+def _succeeded(report: Any) -> bool:
+    """Whether the test ended as it was meant to, an expected failure included."""
+    return report is not None and (report.passed or hasattr(report, "wasxfail"))
+
+
+def _mode_of(node: pytest.Item) -> Mode:
+    """The run's mode, unless this test's marker names its own."""
+    marker = node.get_closest_marker("llmtivo")
+    if marker and marker.args:
+        return Mode(str(marker.args[0]).replace("-", "_"))
+    return node.config.stash[_MODE_KEY]
+
+
+def _guarding(recorder: Recorder, config: pytest.Config) -> AbstractContextManager[None]:
+    """The network guard, when this test is replaying.
+
+    REPLAY promises the network is never touched. The recorder can only keep that promise for calls
+    that reach it; anything going around the seam — an unpatched client, an HTTP call inside a tool
+    — would be billed by a suite reporting itself as replaying. Derived from the mode rather than a
+    flag, because an opt-in guard is one nobody sets. From the RECORDER's mode: `record-new` on a
+    test that has a tape is a replay."""
+    if not recorder.mode.strict:
+        return contextlib.nullcontext()
+
+    def on_block(host: str, error: NetworkBlocked) -> None:
+        if not host.endswith(_BACKGROUND):
+            recorder.violations.append(error)
+
+    return blocked_network(_allowed_hosts(config), on_block=on_block)
+
+
+def _fail_if_swallowed(node: pytest.Item, violations: list[Exception]) -> None:
+    """Fail a test that passed although something in it was refused.
+
+    An application's own `except Exception` (a retry, a fallback) swallows a miss as readily as a
+    provider error, and the test then passes having been answered by nothing."""
+    report = getattr(node, "rep_call", None)
+    marker = node.get_closest_marker("llmtivo")
+    allowed = marker is not None and marker.kwargs.get("allow_violations", False)
+    if violations and not allowed and report is not None and report.passed:
+        pytest.fail(
+            "the test passed, but these were raised during it and swallowed:\n"
+            + "\n".join(f"  {type(v).__name__}: {v}" for v in violations),
+            pytrace=False,
+        )
+
+
+@pytest.fixture
+def llmtivo(
+    request: pytest.FixtureRequest,
+    llmtivo_store: CassetteStore,
+    llmtivo_redact: Callable[[str], str] | None,
+) -> Iterator[LLMTivo]:
+    """A recorder scoped to THIS test, keyed by its nodeid."""
+    node = request.node
     drifts: list[tuple[str, str, str]] = []
     recorder = Recorder(
         llmtivo_store,
-        request.node.nodeid,
-        mode=mode,
+        node.nodeid,
+        mode=_mode_of(node),
         on_drift=lambda *a: drifts.append(a),
-        secrets=_env_secrets(),
+        redact=llmtivo_redact,
+        staged=True,
     )
-    handle = LLMTivo(recorder)
+    node.stash[_RECORDER_KEY] = recorder
+    with _guarding(recorder, request.config):
+        yield LLMTivo(recorder)
 
-    # REPLAY promises the network is never touched. The recorder can only keep that promise for
-    # calls that reach it; anything going around the seam — an unpatched client, an HTTP call inside
-    # a tool — would be billed by a suite reporting itself as replaying. Derived from the mode
-    # rather than a flag, because an opt-in guard is one nobody sets.
-    guard = (
-        blocked_network(_allowed_hosts(request.config)) if mode.strict else contextlib.nullcontext()
-    )
-    with guard:
-        yield handle
-
-    # A test that FAILED while recording leaves a partial tape that `exists()` reports as real, so
-    # the next record-new run resolves to replay and misses. Throw it away instead.
-    report = getattr(request.node, "rep_call", None)
-    if report is not None and report.failed and recorder.stats.recorded:
-        recorder.discard()
-    else:
-        recorder.finish()
-
-    if recorder.stats.unplayed:
-        request.node.add_report_section(
+    if _succeeded(getattr(node, "rep_call", None)) and recorder.unplayed:
+        node.add_report_section(
             "teardown",
             "llmtivo",
-            f"{recorder.stats.unplayed} recorded interaction(s) were never reached — the tape is "
+            f"{recorder.unplayed} recorded interaction(s) were never reached — the tape is "
             f"longer than the code; re-record this test",
         )
     if drifts:
         # a re-recorded call is a real event: it cost money and the tape changed under you
-        request.node.add_report_section(
+        node.add_report_section(
             "teardown",
             "llmtivo",
             f"{len(drifts)} stale interaction(s) re-recorded — commit the cassette",
         )
+    _fail_if_swallowed(node, recorder.violations)
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_teardown(item: pytest.Item) -> Generator[None, None, None]:
+    """Put the recording in place, once EVERY fixture has been torn down.
+
+    Until here nothing has touched the committed tape. A test that failed, was skipped, never
+    reported at all (Ctrl-C), or could not clean up after itself leaves it exactly as it was."""
+    recorder = item.stash.get(_RECORDER_KEY, None)
+    try:
+        yield
+    except BaseException:
+        if recorder is not None:
+            recorder.discard()
+        raise
+    if recorder is not None:
+        if _succeeded(getattr(item, "rep_call", None)):
+            recorder.commit()
+        else:
+            recorder.discard()
+        del item.stash[_RECORDER_KEY]
 
 
 @pytest.hookimpl(hookwrapper=True)

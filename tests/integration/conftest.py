@@ -17,14 +17,19 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from llmtivo.cassette import Cassette
+from llmtivo.guard import blocked_network
 from llmtivo.modes import Mode
-from llmtivo.store import CassetteStore, FileStore
+from llmtivo.recorder import Recorder
+from llmtivo.store import CassetteStore, FileStore, MemoryStore
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from llmtivo.plugin import LLMTivo
 
 CASSETTES = Path(__file__).parent / "cassettes"
@@ -83,3 +88,23 @@ def llmtivo_store(pytestconfig: pytest.Config) -> CassetteStore:
 def recording(llmtivo: LLMTivo) -> bool:
     """True when this run is talking to real providers."""
     return llmtivo.mode in (Mode.RECORD, Mode.RECORD_NEW, Mode.REPLAY_OR_RECORD)
+
+
+def replay_of(llmtivo: LLMTivo) -> Recorder:
+    """A strict replay of everything this test has on tape so far, from a copy of it."""
+    store = MemoryStore()
+    copy = Cassette(store, "copy")
+    for interaction in llmtivo.recorder.cassette.load():
+        copy.append(interaction)
+    return Recorder(store, "copy", mode=Mode.REPLAY)
+
+
+def twice(llmtivo: LLMTivo, app: Callable[[Recorder], Any]) -> tuple[Any, Any]:
+    """What `app` returns in this test's own mode, and what it returns replayed with no network.
+
+    So a run that RECORDS proves that what it just recorded replays, rather than leaving that for
+    whoever runs the suite next. (The guard stops new connections, not one a client already holds
+    open; the strict recorder is what refuses a call that has no recording.)"""
+    first = app(llmtivo.recorder)
+    with blocked_network():
+        return first, app(replay_of(llmtivo))

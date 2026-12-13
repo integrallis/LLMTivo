@@ -23,11 +23,40 @@ import contextlib
 from collections.abc import Iterator
 from typing import Any
 
-from llmtivo.intercept import patched
-from llmtivo.recorder import Codec, Recorder
+from llmtivo.codec import AUTO, Codec
+from llmtivo.intercept import RequestBuilder, first_of, patched
+from llmtivo.keys import NOT_ASKED, DescribedRequest
+from llmtivo.langchain import chat_targets
+from llmtivo.recorder import Recorder  # noqa: TC001 - part of the public signatures
 
 #: Marks which LiteLLM response class a recorded payload came from, so replay rebuilds the same one.
 _TYPE_KEY = "__litellm_class__"
+
+
+def _request(
+    instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any], asked: str
+) -> dict[str, Any]:
+    """`asked` names the parameter that carries the question."""
+    if instance is None:  # `completion(model, messages)`
+        given = dict(zip(("model", asked), args, strict=False)) | kwargs
+    else:  # `client.invoke(messages)`
+        given = {asked: args[0], **kwargs} if args else dict(kwargs)
+    model = given.pop("model", None) or first_of(instance, "model", "model_name")
+    request = DescribedRequest(model=str(model))
+    request.update({k: v for k, v in given.items() if v is not None and k not in NOT_ASKED})
+    request.legacy = _legacy(instance, args, kwargs)
+    return request
+
+
+def _legacy(instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
+    """The call as 0.1 described it, mistakes included: an embedding's input is missing, and a
+    positional model is taken for the messages. Only ever compared with tapes made that way."""
+    model = kwargs.get("model") or first_of(instance, "model", "model_name")
+    messages = kwargs.get("messages")
+    if messages is None and args:
+        messages = args[0]
+    request = {"model": str(model), "messages": messages, "tools": kwargs.get("tools")}
+    return {k: v for k, v in request.items() if v is not None}
 
 
 def litellm_request(instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -35,33 +64,27 @@ def litellm_request(instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
 
     LiteLLM's `completion(model=..., messages=[...])` is keyword-driven, so unlike a chat-client
     method the model is in the CALL rather than on the instance. Falls back to the instance for
-    `ChatLiteLLM`, where it is an attribute.
+    `ChatLiteLLM`, where it is an attribute. Everything else that is part of the question goes in
+    too; sampling and transport do not.
     """
-    model = (
-        kwargs.get("model")
-        or getattr(instance, "model", None)
-        or getattr(instance, "model_name", None)
-    )
-    request: dict[str, Any] = {"model": str(model or "")}
-    messages = kwargs.get("messages")
-    if messages is None and args:
-        messages = args[0]
-    if messages is not None:
-        request["messages"] = messages
-    for key in ("tools", "tool_choice", "response_format"):
-        if key in kwargs:
-            request[key] = kwargs[key]
-    return request
+    return _request(instance, args, kwargs, "messages")
+
+
+def litellm_embedding_request(
+    instance: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> dict[str, Any]:
+    """The request dict for `embedding(model=..., input=[...])`. The input IS the question."""
+    return _request(instance, args, kwargs, "input")
 
 
 def _encode(response: Any) -> Any:
     """A LiteLLM response as a plain dict, tagged with the class to rebuild it as."""
-    dump = getattr(response, "model_dump", None)
-    if dump is None:
-        return response
-    payload = dump()
-    payload[_TYPE_KEY] = type(response).__name__
-    return payload
+    import litellm
+
+    name = type(response).__name__
+    if getattr(litellm, name, None) is not type(response) or not hasattr(response, "model_dump"):
+        return AUTO.encode(response)
+    return {**AUTO.encode(response.model_dump()), _TYPE_KEY: name}
 
 
 def _decode(payload: Any) -> Any:
@@ -73,10 +96,10 @@ def _decode(payload: Any) -> Any:
     the live call returned.
     """
     if not isinstance(payload, dict) or _TYPE_KEY not in payload:
-        return payload
+        return AUTO.decode(payload)
     import litellm
 
-    fields = {k: v for k, v in payload.items() if k != _TYPE_KEY}
+    fields = AUTO.decode({k: v for k, v in payload.items() if k != _TYPE_KEY})
     cls = getattr(litellm, payload[_TYPE_KEY], None)
     return cls(**fields) if cls is not None else fields
 
@@ -84,33 +107,42 @@ def _decode(payload: Any) -> Any:
 #: Translates LiteLLM responses to and from the JSON on the tape.
 RESPONSE_CODEC = Codec(_encode, _decode)
 
+#: The module's entry points, and how to describe a call to each.
+_FUNCTIONS: dict[str, RequestBuilder] = {
+    "completion": litellm_request,
+    "acompletion": litellm_request,
+    "embedding": litellm_embedding_request,
+    "aembedding": litellm_embedding_request,
+}
 
-def _targets() -> list[tuple[Any, str]]:
+
+def _targets() -> list[tuple[Any, ...]]:
     """Every LiteLLM entry point present in this environment.
 
     Resolved at call time and tolerant of absence: LiteLLM is an OPTIONAL dependency, and a project
     using only `ChatLiteLLM` (or only the module functions) must not be forced to install the other.
 
-
-    THE HIGH-LEVEL LAYER ONLY. `ChatLiteLLM.invoke` calls `litellm.completion` underneath, so
-    patching both records every call TWICE — the ordinals double, and a replay serves the inner
-    recording to the outer caller. When LangChain's wrapper is present it IS the layer the
-    application calls, so it wins and the module functions are left alone.
+    BOTH LAYERS, when both are installed. `ChatLiteLLM.invoke` calls `litellm.completion`
+    underneath, and the inner call is recognised as part of the outer one (see [llmtivo.nesting]).
+    Choosing only the higher layer meant that merely having `langchain_litellm` installed stopped
+    direct `litellm.completion` calls from being recorded at all.
     """
+    found: list[tuple[Any, ...]] = []
     with contextlib.suppress(ImportError):
         from langchain_litellm import ChatLiteLLM
 
-        names = [n for n in ("invoke", "ainvoke") if hasattr(ChatLiteLLM, n)]
-        if names:
-            return [(ChatLiteLLM, n) for n in names]
+        # already covered when `patched_langchain` is active: these are BaseChatModel's methods
+        if not getattr(getattr(ChatLiteLLM, "invoke", None), "__llmtivo_patched__", False):
+            found += [(*target, AUTO) for target in chat_targets(ChatLiteLLM)]
 
-    found: list[tuple[Any, str]] = []
     with contextlib.suppress(ImportError):
         import litellm
 
-        for name in ("completion", "acompletion", "embedding", "aembedding"):
-            if hasattr(litellm, name):
-                found.append((litellm, name))
+        found += [
+            (litellm, name, build, None, RESPONSE_CODEC)
+            for name, build in _FUNCTIONS.items()
+            if hasattr(litellm, name)
+        ]
     return found
 
 
@@ -133,14 +165,17 @@ def patched_litellm(recorder: Recorder) -> Iterator[Recorder]:
         )
 
     with contextlib.ExitStack() as stack:
-        for target, method in targets:
+        for target, method, build_request, seam, codec in targets:
             stack.enter_context(
                 patched(
                     target,
                     method,
                     recorder,
-                    build_request=litellm_request,
-                    codec=RESPONSE_CODEC,
+                    build_request=build_request,
+                    codec=codec,
+                    **({} if seam is None else {"seam": seam}),
+                    _finish=False,
                 )
             )
         yield recorder
+        recorder.finish()

@@ -19,26 +19,45 @@ fingerprint gives honesty. Neither alone is enough.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
-from dataclasses import asdict, dataclass, field
+import warnings
+from dataclasses import dataclass, field, fields
 from typing import Any
 
-from llmtivo.store import CassetteStore  # noqa: TC001 - runtime protocol, not just a hint
+from llmtivo.store import PARTIAL, CassetteStore
 
-#: Bumped when the on-disk record shape changes incompatibly.
-SCHEMA = 1
+#: Written on every interaction. Bumped when the on-disk record shape changes incompatibly.
+SCHEMA = 2
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
+
+#: Longest name kept whole. Filesystems stop at 255 bytes, and the store adds a suffix.
+_MAX_NAME = 200
+
+
+class UnsupportedTape(RuntimeError):
+    """The tape was written by a newer llmtivo than this one."""
+
+
+def _flat(test_id: str) -> str:
+    return _UNSAFE.sub("_", test_id).strip("_")
 
 
 def test_id_to_name(test_id: str) -> str:
     """A pytest nodeid → one flat, filesystem-safe cassette name.
 
     Flat rather than nested: `tests/unit/test_x.py::TestY::test_z` becomes a single name, so a
-    cassette directory can be listed and diffed at a glance instead of walked.
+    cassette directory can be listed and diffed at a glance instead of walked. Flattening can make
+    two ids the same (`test_x[a]` and `test_x_a`), so whenever it changes one, a short hash of the
+    real id is added.
     """
-    return _UNSAFE.sub("_", test_id).strip("_")
+    flat = _flat(test_id)
+    if flat == test_id and len(flat) <= _MAX_NAME:
+        return flat
+    digest = hashlib.sha256(test_id.encode("utf-8")).hexdigest()[:8]
+    return f"{flat[: _MAX_NAME - 9]}-{digest}"
 
 
 @dataclass(frozen=True)
@@ -54,78 +73,178 @@ class Interaction:
     recorded_at: str = ""
     latency_ms: float = 0.0
     meta: dict[str, Any] = field(default_factory=dict)
+    #: The exception the call raised, when it raised one. See [llmtivo.errors].
+    error: dict[str, Any] | None = None
+    #: Absent from tapes older than 0.2, which is what the 1s mean.
+    schema: int = 1
+    #: Which [fingerprint][llmtivo.keys] algorithm made `fingerprint`.
+    fp: int = 1
 
     def to_line(self) -> str:
-        return json.dumps(asdict(self), separators=(",", ":"), sort_keys=True, default=str)
+        """Raises `TypeError` for a response that is not JSON: a codec's job, not `repr`'s."""
+        data = {f.name: getattr(self, f.name) for f in fields(self)}
+        if self.error is None:
+            del data["error"]
+        return json.dumps(data, separators=(",", ":"), sort_keys=True)
 
     @staticmethod
     def from_line(line: str) -> Interaction:
+        """One line of a tape. Refuses a format newer than this version understands."""
         data = json.loads(line)
-        known = set(Interaction.__dataclass_fields__)
+        if data.get("schema", 1) > SCHEMA:
+            raise UnsupportedTape(
+                f"this tape uses format {data['schema']} and this llmtivo reads up to {SCHEMA} — "
+                f"upgrade llmtivo"
+            )
+        known = {f.name for f in fields(Interaction)}
         return Interaction(**{k: v for k, v in data.items() if k in known})
 
 
 class Cassette:
-    """The recorded interactions for one test."""
+    """The recorded interactions for one test.
 
-    def __init__(self, store: CassetteStore, test_id: str) -> None:
+    With `staged=True`, everything is written to one side and the existing tape is not touched until
+    [commit][llmtivo.cassette.Cassette.commit]. A recording that fails, or is killed, then costs
+    nothing. It needs an owner who WILL commit, which the pytest plugin is and a bare `Recorder` is
+    not, so it is off by default and writes go straight to the tape.
+    """
+
+    def __init__(self, store: CassetteStore, test_id: str, *, staged: bool = False) -> None:
         self.store = store
         self.test_id = test_id
         self.name = test_id_to_name(test_id)
+        self.staged = staged
         self._loaded: list[Interaction] | None = None
+        #: The tape's lines before this run wrote to it. None until it does.
+        self._before: list[str] | None = None
+        #: The name reads and writes go to.
+        self._active = self.name
+        former = _flat(test_id)  # the name this test's tape had before 0.2
+        renamed = former != self.name and len(former) <= _MAX_NAME
+        if renamed and not store.exists(self.name) and store.exists(former):
+            self._active = former
+        self._source = self._active
 
     # ---- reading -------------------------------------------------------------------------
 
     def exists(self) -> bool:
-        return self.store.exists(self.name)
+        """Whether this test has a tape."""
+        return self.store.exists(self._active)
 
     def load(self) -> list[Interaction]:
         """Every interaction in recorded order (cached — a cassette is immutable while replaying)."""
         if self._loaded is None:
-            self._loaded = [Interaction.from_line(x) for x in self.store.read_lines(self.name)]
+            self._loaded = [Interaction.from_line(x) for x in self.store.read_lines(self._active)]
         return self._loaded
-
-    def get(self, ordinal: int) -> Interaction | None:
-        """The interaction recorded as call number `ordinal` (1-based), or None if not recorded."""
-        return next((i for i in self.load() if i.ordinal == ordinal), None)
 
     def __len__(self) -> int:
         return len(self.load())
 
     # ---- writing -------------------------------------------------------------------------
 
+    def _begin(self, *, keep: bool) -> None:
+        """Get ready to write, once, remembering what was there."""
+        if self._before is not None:
+            return
+        try:
+            self._before = self.store.read_lines(self._source)
+        except Exception:
+            if keep:
+                raise
+            self._before = []  # an unreadable tape is a reason to re-record, not an obstacle to it
+        self._active = self.name + (PARTIAL if self.staged else "")
+        if self._source == self._active and keep:
+            return
+        if not self.staged:
+            self._note_former()
+        self.store.delete(self._active)
+        if keep:
+            for line in self._before:
+                self.store.append_line(self._active, line)
+        else:
+            self._loaded = []
+
     def append(self, interaction: Interaction) -> None:
         """Append one interaction, durably — a crashed recording keeps everything already written."""
-        self.store.append_line(self.name, interaction.to_line())
+        line = interaction.to_line()  # first: a response that cannot be written must change nothing
+        self._begin(keep=True)
+        self.store.append_line(self._active, line)
         if self._loaded is not None:
             self._loaded.append(interaction)
 
-    def truncate_from(self, ordinal: int) -> None:
-        """Drop the interaction at `ordinal` AND every one after it.
-
-        A stale interaction poisons its tail. In an agentic loop call N+1's prompt CONTAINS call N's
-        response, so once N is re-answered the conversation diverges and every later recording is a
-        reply to a question that will no longer be asked. Keeping them would replay answers from an
-        abandoned branch."""
-        kept = [i for i in self.load() if i.ordinal < ordinal]
-        self.store.delete(self.name)
+    def rewrite(self, interactions: list[Interaction]) -> None:
+        """Replace the whole tape."""
+        self._begin(keep=False)
+        self.store.delete(self._active)
         self._loaded = []
-        for interaction in kept:
+        for interaction in interactions:
             self.append(interaction)
 
     def truncate(self) -> None:
         """Drop the cassette, so a re-record starts clean rather than half-overwritten."""
-        self.store.delete(self.name)
-        self._loaded = None
+        self.rewrite([])
+
+    def compact(self) -> None:
+        """Rewrite the tape as compactly as the store can."""
+        self.store.compact(self._active)
+
+    def commit(self) -> None:
+        """Put a staged recording in place of the tape. An empty one means the test stopped calling."""
+        if not self.staged or self._before is None:
+            return
+        if self.store.exists(self._active):
+            self.compact()
+            self._move(self._active, self.name)
+        else:
+            self.store.delete(self.name)
+        self._note_former()
+        self._settle(self.name)
+
+    def rollback(self) -> None:
+        """Undo everything this run wrote."""
+        if self._before is None:
+            return
+        self.store.delete(self._active)
+        if self._source == self._active:  # written in place, so the old lines have to go back
+            for line in self._before:
+                self.store.append_line(self._active, line)
+            self.compact()
+        self._settle(self._source)
+
+    def _note_former(self) -> None:
+        """Say that this test's tape has a new name. The old file is left alone: under the old
+        naming it may equally have belonged to another test."""
+        if self._source != self.name and self.store.exists(self._source):
+            warnings.warn(
+                f"{self.test_id} is now recorded as {self.name}. Its former tape, {self._source}, "
+                f"can be deleted once no other test uses it.",
+                stacklevel=2,
+            )
+
+    def _move(self, source: str, target: str) -> None:
+        replace = getattr(self.store, "replace", None)
+        if callable(replace):
+            replace(source, target)
+            return
+        lines = self.store.read_lines(source)
+        self.store.delete(target)
+        for line in lines:
+            self.store.append_line(target, line)
+        self.store.delete(source)
+
+    def _settle(self, name: str) -> None:
+        self._active = self._source = name
+        self._before = self._loaded = None
 
     # ---- inspection ----------------------------------------------------------------------
 
     def summary(self) -> dict[str, Any]:
+        """What is on the tape, for reporting."""
         items = self.load()
         return {
             "test_id": self.test_id,
             "name": self.name,
             "interactions": len(items),
-            "bytes": self.store.size_bytes(self.name),
+            "bytes": self.store.size_bytes(self._active),
             "models": sorted({i.model for i in items if i.model}),
         }

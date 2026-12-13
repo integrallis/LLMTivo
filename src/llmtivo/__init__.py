@@ -23,11 +23,13 @@ Design in one line each — the reasoning lives in each module:
 
 from __future__ import annotations
 
-from llmtivo.cassette import Cassette, Interaction
+from llmtivo.cassette import Cassette, Interaction, UnsupportedTape
+from llmtivo.codec import Codec, UnrecordableResponse
+from llmtivo.errors import ReplayedError
 from llmtivo.intercept import patched, patched_all
 from llmtivo.keys import fingerprint
 from llmtivo.modes import CassetteMiss, FingerprintDrift, Mode
-from llmtivo.recorder import Recorder, Stats
+from llmtivo.recorder import LegacyTapeWarning, Recorder, Stats
 from llmtivo.store import CassetteStore, FileStore, MemoryStore
 
 __version__ = "0.1.7"
@@ -36,13 +38,18 @@ __all__ = [
     "Cassette",
     "CassetteMiss",
     "CassetteStore",
+    "Codec",
     "FileStore",
     "FingerprintDrift",
     "Interaction",
+    "LegacyTapeWarning",
     "MemoryStore",
     "Mode",
     "Recorder",
+    "ReplayedError",
     "Stats",
+    "UnrecordableResponse",
+    "UnsupportedTape",
     "fingerprint",
     "patched",
     "patched_all",
