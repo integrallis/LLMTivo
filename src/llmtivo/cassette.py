@@ -61,6 +61,12 @@ def test_id_to_name(test_id: str) -> str:
     return f"{flat[: _MAX_NAME - 9]}-{digest}"
 
 
+def names_of(test_id: str) -> tuple[str, str]:
+    """What this test's tape is called, and what it was called before 0.2."""
+    former = _flat(test_id)
+    return test_id_to_name(test_id), former if len(former) <= _MAX_NAME else ""
+
+
 @dataclass(frozen=True)
 class Interaction:
     """One recorded model call."""
@@ -132,9 +138,8 @@ class Cassette:
         self._before: list[str] | None = None
         #: The name reads and writes go to.
         self._active = self.name
-        former = _flat(test_id)  # the name this test's tape had before 0.2
-        renamed = former != self.name and len(former) <= _MAX_NAME
-        if renamed and not store.exists(self.name) and store.exists(former):
+        _, former = names_of(test_id)
+        if former not in ("", self.name) and not store.exists(self.name) and store.exists(former):
             self._active = former
         self._source = self._active
 

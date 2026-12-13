@@ -56,6 +56,11 @@ def _line(path: str, old: Any, new: Any) -> str:
     return f"{path}: {_excerpt(old, start)} → {_excerpt(new, start)}"
 
 
+def places(old: Any, new: Any) -> list[str]:
+    """Where `old` and `new` differ, without saying what is there."""
+    return [path for path, _, _ in _walk(old, new, "")]
+
+
 def differences(
     old: Any, new: Any, *, limit: int = 3, view: Callable[[Any], Any] = lambda value: value
 ) -> list[str]:

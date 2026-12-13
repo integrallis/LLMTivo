@@ -8,6 +8,8 @@ from notes import Notes
 from llmtivo import CassetteMiss, FileStore, MemoryStore, Mode, Recorder, patched
 from llmtivo.cassette import Cassette
 
+pytest_plugins = ["pytester"]
+
 
 class CountingStore(FileStore):
     """The real store, keeping count."""
