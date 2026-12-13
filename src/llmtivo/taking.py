@@ -25,6 +25,7 @@ from llmtivo.replies import AsyncStream, Stream, closer
 if TYPE_CHECKING:
     from llmtivo.playback import Decision, Playback
     from llmtivo.redact import Redactor
+    from llmtivo.storable import Storable
 
 
 class Take:
@@ -78,8 +79,9 @@ class Take:
 class Writer:
     """Records takes through one [Playback][llmtivo.playback.Playback]."""
 
-    def __init__(self, playback: Playback, redactor: Redactor) -> None:
+    def __init__(self, playback: Playback, redactor: Redactor, storable: Storable) -> None:
         self._playback = playback
+        self._storable = storable
         self._redactor = redactor
         self._lock = threading.Lock()
         #: Streams begun and not yet on the tape.
@@ -102,7 +104,7 @@ class Writer:
             Interaction(
                 ordinal=take.ordinal,
                 fingerprint=take.asked.fingerprint,
-                request=redactor.request(_storable(request)),
+                request=self._storable(request),
                 response=redactor.chunks(response) if streamed else redactor.value(response),
                 model=redactor.text(str(request.get("model", ""))),
                 recorded_at=datetime.now(UTC).isoformat(timespec="seconds"),
@@ -208,29 +210,3 @@ async def aclose(live: Any) -> None:
     """Close an async stream, whichever way its library spells that."""
     if callable(close := closer(live)) and inspect.isawaitable(closing := close()):
         await closing
-
-
-def _storable(request: dict[str, Any]) -> dict[str, Any]:
-    """A JSON-safe view of a request. Never worth failing a recording over."""
-    out: dict[str, Any] = {}
-    for key, value in request.items():
-        try:
-            out[str(key)] = _plain(value)
-        except Exception:
-            out[str(key)] = repr(value)
-    return out
-
-
-def _plain(value: Any) -> Any:
-    """A JSON-safe view of a nested value, preserving message shape."""
-    if isinstance(value, dict):
-        return {str(k): _plain(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_plain(v) for v in value]
-    if hasattr(value, "content") and hasattr(value, "type"):  # a LangChain message
-        message = {"role": str(value.type), "content": _plain(value.content)}
-        calls = getattr(value, "tool_calls", None)
-        return {**message, "tool_calls": _plain(calls)} if calls else message
-    if isinstance(value, (str, int, float, bool, type(None))):
-        return value
-    return str(value)

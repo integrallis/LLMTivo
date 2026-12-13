@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import unquote
 
-from llmtivo.codec import TAG
+from llmtivo.codec import FLOATS, TAG
 
 #: Stands in for a redacted secret, so the tape still reads as a request rather than losing a field.
 REDACTED = "<REDACTED>"
@@ -161,6 +161,8 @@ class Redactor:
         """Redact every string in a JSON-shaped value, at any depth."""
         if isinstance(value, str):
             return self.text(value)
+        if isinstance(value, dict) and value.get(TAG) == FLOATS:
+            return value  # numbers, whatever their encoding happens to spell
         if isinstance(value, dict) and _is_bytes(value):
             return _as_base64({**value, "base64": self._binary(_as_text(value)["base64"])})
         if isinstance(value, dict):
@@ -177,15 +179,13 @@ class Redactor:
             text = text[:start] + REDACTED + text[end:]
         return self._hook(text) if self._hook and not _SURROGATE.search(text) else text
 
-    def request(self, request: dict[str, Any]) -> dict[str, Any]:
-        """Redact a JSON-shaped request by key as well as by value."""
-        kept = {
-            k: v
-            for k, v in request.items()
-            if _name(k) not in _CREDENTIAL_KEYS and _name(k) not in _TRANSPORT_KEYS
-        }
-        redacted: dict[str, Any] = self.value(_mask_credentials(kept))
-        return redacted
+    def drops(self, key: Any) -> bool:
+        """Whether a request's field is left out altogether."""
+        return _name(key) in _CREDENTIAL_KEYS or _name(key) in _TRANSPORT_KEYS
+
+    def nested(self, value: Any) -> Any:
+        """Redact something inside a request, by key as well as by value."""
+        return self.value(_mask_credentials(value))
 
     def chunks(self, chunks: list[Any]) -> list[Any]:
         """Redact a stream, including a secret SPLIT across chunks.

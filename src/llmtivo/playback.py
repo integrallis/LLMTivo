@@ -9,15 +9,19 @@ from __future__ import annotations
 
 import threading
 import warnings
-from collections.abc import Callable
+from collections import deque
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
-from llmtivo.keys import VERSION, fingerprint, fingerprint_v1
+from llmtivo.differences import differences
+from llmtivo.keys import VERSION, fingerprint_v1
 from llmtivo.modes import CassetteMiss, FingerprintDrift, Mode
 
 if TYPE_CHECKING:
     from llmtivo.cassette import Cassette, Interaction
+    from llmtivo.keys import Fingerprinter
+    from llmtivo.storable import Storable
 
 
 class LegacyTapeWarning(UserWarning):
@@ -27,9 +31,9 @@ class LegacyTapeWarning(UserWarning):
 class Asked:
     """One request, and its fingerprint under each algorithm a tape may have used."""
 
-    def __init__(self, request: dict[str, Any], scrub: Callable[[Any], Any]) -> None:
+    def __init__(self, request: dict[str, Any], fingerprint: str) -> None:
         self.request = request
-        self.fingerprint = fingerprint(request, scrub)
+        self.fingerprint = fingerprint
         self._v1: str | None = None
 
     @property
@@ -39,10 +43,6 @@ class Asked:
             # a seam that has since learned to describe a call better supplies its old description
             self._v1 = fingerprint_v1(getattr(self.request, "legacy", self.request))
         return self._v1
-
-    def answered_by(self, item: Interaction) -> bool:
-        """Whether `item` was recorded for this question."""
-        return item.fingerprint == (self.v1 if item.fp < VERSION else self.fingerprint)
 
 
 @dataclass(frozen=True)
@@ -70,6 +70,63 @@ class Stats:
         return self.replayed + self.recorded
 
 
+class Pool:
+    """Recordings nothing has asked for yet, found by position or by question without a search."""
+
+    def __init__(self, items: list[Interaction]) -> None:
+        #: By place on the tape, which is the order they are offered in.
+        self._left = dict(enumerate(items))
+        self._at: dict[int, list[int]] = {}
+        self._for: dict[tuple[bool, str], deque[int]] = {}
+        for place, item in self._left.items():
+            self._at.setdefault(item.ordinal, []).append(place)
+            self._for.setdefault((item.fp < VERSION, item.fingerprint), deque()).append(place)
+        self._old = any(item.fp < VERSION for item in items)
+
+    def __len__(self) -> int:
+        return len(self._left)
+
+    def __iter__(self) -> Iterator[Interaction]:
+        return iter(self._left.values())
+
+    def _answers(self, asked: Asked) -> list[int]:
+        """The first recording left for this question, under each algorithm in use on the tape."""
+        # working out the old fingerprint costs something, so only for a tape that needs it
+        names = [(False, asked.fingerprint), *([(True, asked.v1)] if self._old else [])]
+        found = []
+        for places in (self._for.get(name) for name in names):
+            while places and places[0] not in self._left:
+                places.popleft()
+            found += list(places)[:1] if places else []
+        return found
+
+    def at(self, ordinal: int) -> int | None:
+        """Where the recording made at `ordinal` is, if nothing has taken it."""
+        return next((p for p in self._at.get(ordinal, ()) if p in self._left), None)
+
+    def find(self, ordinal: int, asked: Asked) -> int | None:
+        """Where the answer to `asked` is, the one recorded at `ordinal` first."""
+        for place in self._at.get(ordinal, ()):
+            item = self._left.get(place)
+            if item is not None and item.fingerprint == (
+                asked.v1 if item.fp < VERSION else asked.fingerprint
+            ):
+                return place
+        return min(self._answers(asked), default=None)
+
+    def take(self, place: int) -> Interaction:
+        """Remove and return one recording."""
+        return self._left.pop(place)
+
+    def peek(self, place: int) -> Interaction:
+        """One recording, left where it is."""
+        return self._left[place]
+
+    def clear(self) -> None:
+        """Drop everything left."""
+        self._left.clear()
+
+
 class Playback:
     """One run's progress through one tape: what it has asked, and what it was answered with."""
 
@@ -78,7 +135,8 @@ class Playback:
         cassette: Cassette,
         mode: Mode,
         *,
-        scrub: Callable[[Any], Any],
+        fingerprint: Fingerprinter,
+        storable: Storable,
         on_drift: Callable[[str, str, str], None],
     ) -> None:
         self.cassette = cassette
@@ -87,14 +145,17 @@ class Playback:
         #: Every refusal so far. An application's own `except Exception` can swallow the exception;
         #: it cannot swallow this, so a test that should have failed still can.
         self.violations: list[Exception] = []
-        self._scrub = scrub
+        self._fingerprint = fingerprint
+        self._storable = storable
         self._on_drift = on_drift
         self._ordinal = 0
         self._lock = threading.RLock()
         #: What this run has been answered with, by the order it asked.
         self._played: dict[int, Interaction] = {}
         #: Recordings nothing has asked for yet. Each answers exactly one call.
-        self._waiting: list[Interaction] | None = None
+        self._waiting: Pool | None = None
+        #: Calls answered when the tape was last put in order.
+        self._finished = 0
         self._warned = False
 
     @property
@@ -103,9 +164,9 @@ class Playback:
         return len(self._pool)
 
     @property
-    def _pool(self) -> list[Interaction]:
+    def _pool(self) -> Pool:
         if self._waiting is None:
-            self._waiting = list(self.cassette.load()) if self.mode.may_replay else []
+            self._waiting = Pool(self.cassette.load() if self.mode.may_replay else [])
         return self._waiting
 
     def _refuse(self, error: Exception) -> Exception:
@@ -120,14 +181,14 @@ class Playback:
 
         Held under one lock throughout because real pipelines fan out — a thread pool over stories,
         an `asyncio.gather` over candidates — and two drifts at once would otherwise interleave."""
-        asked = Asked(request, self._scrub)
+        asked = Asked(request, self._fingerprint(request))
         with self._lock:
             self._ordinal += 1
             ordinal = self._ordinal
             if self.mode.may_replay:
                 if (item := self._claim(ordinal, asked)) is not None:
                     self.stats.replayed += 1
-                    self._played[ordinal] = replace(item, ordinal=ordinal)
+                    self._played[ordinal] = _at(item, ordinal)
                     return Decision(ordinal, asked, item)
                 self._unanswered(ordinal, asked)
             if not self.mode.may_record:
@@ -150,16 +211,11 @@ class Playback:
 
         Caller holds the lock.
         """
-        fallback: int | None = None
-        for index, item in enumerate(self._pool):
-            if item.ordinal == ordinal and asked.answered_by(item):
-                return self._serve(index, asked)
-            if fallback is None and asked.answered_by(item):
-                fallback = index
-        return None if fallback is None else self._serve(fallback, asked)
+        place = self._pool.find(ordinal, asked)
+        return None if place is None else self._serve(place, asked)
 
-    def _serve(self, index: int, asked: Asked) -> Interaction:
-        item = self._pool.pop(index)
+    def _serve(self, place: int, asked: Asked) -> Interaction:
+        item = self._pool.take(place)
         if item.fp < VERSION and asked.v1 != asked.fingerprint and not self._warned:
             self._warned = True
             warnings.warn(
@@ -173,8 +229,8 @@ class Playback:
 
     def _unanswered(self, ordinal: int, asked: Asked) -> None:
         """Nothing on the tape answers this question, at this position or anywhere else."""
-        stale = next((i for i in self._pool if i.ordinal == ordinal), None)
-        if stale is not None:
+        if (place := self._pool.at(ordinal)) is not None:
+            stale = self._pool.peek(place)
             # STALE. The tape answers a question this code no longer asks, so it is not evidence
             # of anything — order ADDRESSES an interaction, the fingerprint VALIDATES it. (When the
             # recording at this position has already been served, this is a miss and not a drift.)
@@ -185,7 +241,7 @@ class Playback:
                         f"{self.cassette.test_id} call #{ordinal}: recorded for request "
                         f"{stale.fingerprint}, now asked {asked.fingerprint} — the prompt changed, "
                         f"so the recorded response is no longer an answer to it. Re-record this "
-                        f"test."
+                        f"test.{self._changes(stale, asked)}"
                     )
                 )
             self._on_drift(self.cassette.test_id, stale.fingerprint, asked.fingerprint)
@@ -202,6 +258,16 @@ class Playback:
                 )
             )
 
+    def _changes(self, stale: Interaction, asked: Asked) -> str:
+        """What is different, for the message: whether to re-record or to name something that always
+        changes depends on it."""
+        found = differences(
+            stale.request, self._storable(asked.request), view=self._fingerprint.view
+        )
+        if not found:
+            return ""
+        return "\n  " + "\n  ".join(found) + "\nIf this differs on every run, add a normalizer."
+
     def _in_order(self) -> list[Interaction]:
         return [self._played[n] for n in sorted(self._played)]
 
@@ -215,15 +281,20 @@ class Playback:
     def finish(self) -> None:
         """Leave a tape that replays the run which just ended."""
         self.stats.unplayed = self.unplayed  # stamped for the run report
-        if not self.stats.recorded:
+        if not self.stats.recorded or self._finished == self._ordinal:
             return
+        self._finished = self._ordinal
         if self.mode is not Mode.RECORD:
             # calls were added to an existing tape: number it by the run that just succeeded, with
             # anything it did not reach kept at the end
             played = self._in_order()
             last = self._ordinal
-            rest = [replace(item, ordinal=last + n) for n, item in enumerate(self._pool, 1)]
+            rest = [_at(item, last + n) for n, item in enumerate(self._pool, 1)]
             if self.cassette.load() != played + rest:
                 self.cassette.rewrite(played + rest)
         if not self.cassette.staged:  # a staged tape is compacted once, by `commit`
             self.cassette.compact()
+
+
+def _at(item: Interaction, ordinal: int) -> Interaction:
+    return item if item.ordinal == ordinal else replace(item, ordinal=ordinal)

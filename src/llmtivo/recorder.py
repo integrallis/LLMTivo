@@ -18,11 +18,14 @@ from typing import Any
 
 from llmtivo.cassette import Cassette, Interaction
 from llmtivo.codec import AUTO, IDENTITY, Codec
+from llmtivo.keys import Fingerprinter
 from llmtivo.modes import Mode, resolve
 from llmtivo.nesting import serving
+from llmtivo.normalizers import Normalizer  # noqa: TC001 - part of the public signatures
 from llmtivo.playback import Decision, LegacyTapeWarning, Playback, Stats
 from llmtivo.redact import Redactor, env_secrets
 from llmtivo.replies import Outcome, Replay, aplay, as_stream, outcome_of, play, reply
+from llmtivo.storable import Storable
 from llmtivo.store import CassetteStore  # noqa: TC001 - runtime protocol, not just a hint
 from llmtivo.taking import Take, Writer
 
@@ -41,20 +44,27 @@ class Recorder:
         on_drift: Callable[[str, str, str], None] | None = None,
         secrets: Sequence[str | None] = (),
         redact: Callable[[str], str] | None = None,
+        normalizers: Iterable[Normalizer] = (),
         staged: bool = False,
     ) -> None:
         """`secrets` adds to the credentials found in the environment; `redact` gets every string
-        about to be written. `staged` keeps the existing tape until `commit()` — for an owner that
+        about to be written. `normalizers` name what differs between two runs of the same question,
+        see [llmtivo.normalizers]. `staged` keeps the existing tape until `commit()` — for an owner that
         will call it."""
         redactor = Redactor([*secrets, *env_secrets()], redact)
+        storable = Storable(redactor)
         self.cassette = Cassette(store, test_id, staged=staged)
         self.requested_mode = mode
         self.mode = resolve(mode, self.cassette.exists())
         self.on_drift = on_drift
         self._playback = Playback(
-            self.cassette, self.mode, scrub=redactor.value, on_drift=self._drifted
+            self.cassette,
+            self.mode,
+            fingerprint=Fingerprinter(redactor.value, normalizers),
+            storable=storable,
+            on_drift=self._drifted,
         )
-        self._writer = Writer(self._playback, redactor)
+        self._writer = Writer(self._playback, redactor, storable)
         #: Tool names whose EFFECT is the point, not their result — they RUN on replay.
         #:
         #: A tool's recorded result is not its effect. MEASURED in a downstream whole-build tape:

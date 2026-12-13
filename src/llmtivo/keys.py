@@ -27,18 +27,28 @@ import dataclasses
 import enum
 import hashlib
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from llmtivo.keys_v1 import (
-    digest,
+    compact,
+    digest_of,
     fingerprint_v1,
     messages_v1,
     normalize,
     stable,
 )
+from llmtivo.memo import Memo
+from llmtivo.normalizers import Normalizer, Normalizers
 
-__all__ = ["VERSION", "DescribedRequest", "fingerprint", "fingerprint_v1", "is_runnable_config"]
+__all__ = [
+    "VERSION",
+    "DescribedRequest",
+    "Fingerprinter",
+    "fingerprint",
+    "fingerprint_v1",
+    "is_runnable_config",
+]
 
 #: The algorithm [fingerprint][llmtivo.keys.fingerprint] implements. 1 is everything before 0.2.
 VERSION = 2
@@ -211,17 +221,19 @@ def _message(message: Any, basic: dict[str, str]) -> dict[str, Any]:
     return {**basic, "more": more} if more else dict(basic)
 
 
-def _messages(request: dict[str, Any]) -> list[dict[str, Any]]:
+def _listed(request: dict[str, Any]) -> list[Any]:
+    """The messages, however the caller passed them."""
     raw = request.get("messages") or request.get("input") or []
     convert: Any = getattr(raw, "to_messages", None)
     if callable(convert):  # a LangChain PromptValue
         raw = convert()
-    if not isinstance(raw, (str, list, tuple)):
-        raw = [raw]
-    basics = messages_v1({"messages": raw})
     if isinstance(raw, str):
-        return list(basics)
-    return [_message(m, basic) for m, basic in zip(raw, basics, strict=True)]
+        return [{"role": "user", "content": raw}]
+    return list(raw) if isinstance(raw, (list, tuple)) else [raw]
+
+
+def _said(message: Any) -> dict[str, Any]:
+    return _message(message, messages_v1({"messages": [message]})[0])
 
 
 def _read(tool: Any, *names: str) -> Any:
@@ -274,29 +286,61 @@ def _options(value: Any) -> Any:
     }
 
 
-def _extras(request: dict[str, Any]) -> dict[str, Any]:
-    """Every other field that is part of the question."""
-    asked = {k: _options(v) for k, v in request.items() if _is_question(k, v, request)}
-    return {k: _meaning(v) for k, v in asked.items() if v != {}}
-
-
-def fingerprint(request: dict[str, Any], scrub: Callable[[Any], Any] | None = None) -> str:
-    """A stable digest of the request's MEANING (see the module docstring for what counts).
+class Fingerprinter:
+    """Digests requests, rendering each distinct message only once.
 
     `scrub` redacts what is digested. A secret that a tool returned is already redacted when replay
     quotes it in the next prompt, so recording has to digest that prompt the way it will look."""
-    material: dict[str, Any] = {
-        "model": str(request.get("model", "")),
-        "messages": _messages(request),
-        "tools": _tool_names(request.get("tools")),
-    }
-    # added only when present, so a plain chat call digests exactly as it always has
-    if "texts" in request:  # an embedding: the texts ARE the question
-        material["texts"] = stable(request.get("texts"))
-    if "tool" in request:
-        material["tool"] = str(request.get("tool", ""))
-        material["args"] = stable(request.get("args"))
-        material["kwargs"] = stable(request.get("kwargs"))
-    if extras := _extras(request):
-        material["extras"] = extras
-    return digest(scrub(material) if scrub else material)
+
+    def __init__(
+        self, scrub: Callable[[Any], Any] | None = None, normalizers: Iterable[Normalizer] = ()
+    ) -> None:
+        self._scrub = scrub
+        self._normalizers = Normalizers(normalizers)
+        self._message = Memo(lambda message: self._json(_said(message)))
+        self._item = Memo(lambda item: self._json(_meaning(item)))
+
+    def view(self, value: Any) -> Any:
+        """A JSON-shaped value as this digests it: redacted, then normalized."""
+        return self._normalizers.value(self._scrub(value) if self._scrub else value)
+
+    def _json(self, value: Any) -> bytes:
+        return compact(self.view(value))
+
+    def _fields(self, fields: dict[str, bytes]) -> bytes:
+        named = sorted((self.view(name), value) for name, value in fields.items())
+        return b"{" + b",".join(compact(name) + b":" + value for name, value in named) + b"}"
+
+    def _extra(self, value: Any) -> bytes:
+        if isinstance(value, (list, tuple)):  # Gemini's `contents` is a history as well
+            return _array(self._item(item) for item in value)
+        return self._json(_meaning(value))
+
+    def __call__(self, request: dict[str, Any]) -> str:
+        """A stable digest of the request's MEANING (see the module docstring for what counts)."""
+        request = self._normalizers.request(request)
+        material = {
+            "model": self._json(str(request.get("model", ""))),
+            "messages": _array(self._message(message) for message in _listed(request)),
+            "tools": self._json(_tool_names(request.get("tools"))),
+        }
+        # added only when present, so a plain chat call digests exactly as it always has
+        if "texts" in request:  # an embedding: the texts ARE the question
+            material["texts"] = self._json(stable(request.get("texts")))
+        if "tool" in request:
+            material["tool"] = self._json(str(request.get("tool", "")))
+            material["args"] = self._json(stable(request.get("args")))
+            material["kwargs"] = self._json(stable(request.get("kwargs")))
+        asked = {k: _options(v) for k, v in request.items() if _is_question(k, v, request)}
+        if extras := {k: self._extra(v) for k, v in asked.items() if v != {}}:
+            material["extras"] = self._fields(extras)
+        return digest_of(self._fields(material))
+
+
+def _array(items: Iterable[bytes]) -> bytes:
+    return b"[" + b",".join(items) + b"]"
+
+
+def fingerprint(request: dict[str, Any], scrub: Callable[[Any], Any] | None = None) -> str:
+    """The digest of one request on its own. See [Fingerprinter][llmtivo.keys.Fingerprinter]."""
+    return Fingerprinter(scrub)(request)
