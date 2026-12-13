@@ -21,6 +21,20 @@ rec = Recorder(FileStore("tests/cassettes"), test_id, mode=Mode.REPLAY)
 response = rec.call(request, perform=lambda: real_client.invoke(request))
 ```
 
+## Which seam
+
+A seam is where calls are intercepted. Which one an application needs depends on what it imports:
+
+| The application calls | Use |
+|---|---|
+| LangChain, LangGraph or DeepAgents | `llmtivo.langchain()` |
+| LiteLLM | `llmtivo.litellm()` |
+| a provider's own SDK: OpenAI, Anthropic, Gemini, Ollama and others built on `httpx` | `llmtivo.http()` |
+| Bedrock through `boto3` | `llmtivo.bedrock()` |
+| anything else | `llmtivo.patch(Client, "method")` |
+
+They can be used together. A call that passes through two of them is recorded once.
+
 ## Modes
 
 The mode answers one question: **when the tape does not have what this call needs, what happens?**
@@ -86,10 +100,35 @@ this exact fingerprint is served instead. Each recording is consumed once, so tw
 a changed question and still drifts. Recording is serialised, so a fan-out cannot lose an
 interaction to a torn counter.
 
+### When a request drifts
+
+The error says what changed, not just that something did:
+
+```
+FingerprintDrift: test_rag call #2: recorded for request …, now asked … — the prompt changed, …
+  texts[0]: 'What do cats eat?' → 'What do dogs eat?'
+```
+
+### Prompts that differ on every run
+
+A prompt that says today's date, a run id or a temporary path asks a new question each time. Name
+what varies and it is left out of the fingerprint. The tape still stores the request as it was sent.
+
+```python
+from llmtivo.normalizers import ISO_DATES, PYTEST_TMP, UUIDS
+
+@pytest.fixture(scope="session")
+def llmtivo_normalizers():
+    return [ISO_DATES, UUIDS, PYTEST_TMP, (r"build-\d+", "<BUILD>")]
+```
+
+A normalizer is a pattern with its replacement, or a function from request to request. Changing them
+changes the fingerprints they affect, so re-record those tests.
+
 ## Storage: filesystem by default
 
-A cassette is an artifact of the repo — reviewable in a diff, carried by the same git history as the
-test that produced it, needing nothing booted. A database is a legitimate **pluggable backend** for
+A cassette is an artifact of the repo — carried by the same git history as the test that produced
+it, [reviewable in a diff](#reading-and-looking-after-tapes), needing nothing booted. A database is a legitimate **pluggable backend** for
 teams that want one (implement the `CassetteStore` protocol), but it is never a prerequisite for
 running the tests.
 
@@ -119,6 +158,18 @@ JSON Lines rather than one document because recording **appends**. Each interact
 frame, so a run that dies halfway leaves every earlier interaction intact and replayable — zstd
 decodes concatenated frames as a single stream, so appending stays a plain `open(..., "ab")`.
 
+An agent sends its whole history on every turn, so a tape that stored each request in full would
+grow with the square of the conversation. Each message is stored once and referred to after that,
+and embeddings that are exactly float32 are stored as such. `python benchmarks/tapes.py` measures
+it; compared with storing everything in full:
+
+| | before | after |
+|---|---|---|
+| 400-turn agent, uncompressed tape | 216.7 MB | 1.33 MB |
+| recording it | 22.8 s | 0.54 s |
+| replaying it | 7.0 s | 0.28 s |
+| 500 embeddings | 6.91 MB | 3.04 MB |
+
 A replayed response is what the model returned, apart from [secrets](#secrets). A file cut off
 mid-write keeps every complete interaction, with a warning.
 
@@ -139,8 +190,7 @@ def test_the_build(llmtivo):
         assert build() == expected
 ```
 
-`llmtivo.litellm()` does the same for LiteLLM, and `llmtivo.patch(Completions, "create")` for any
-other client. Responses come back as the type they were: SDK objects, messages, streams.
+The [other seams](#which-seam) work the same way. Responses come back as the type they were: SDK objects, messages, streams.
 
 ```bash
 pytest                        # replay — the default, CI-safe, costs nothing
@@ -156,9 +206,58 @@ catches a cassette miss as readily as a provider error. A test that means to pro
 `@pytest.mark.llmtivo(allow_violations=True)`.
 
 `@pytest.mark.llmtivo("off")` overrides one test. `--llmtivo-dir` moves the tapes. Interception
-patches one method on one class for the duration of a test and restores it unconditionally — no
-import hooks, no HTTP-layer monkeying — so the application under test contains no LLMTivo code and
+patches named methods for the duration of a test and restores them unconditionally, so the application under test contains no LLMTivo code and
 cannot accidentally ship it. `patch_all` puts several clients on one tape in real call order.
+
+### The summary
+
+```
+------------------- llmtivo: mode=replay dir=tests/cassettes -------------------
+142 replayed, 0 recorded, 1 test with unplayed recordings
+  tests/test_agent.py::test_plan: 4 unplayed
+tokens on tape: 11.2k in / 944 out (claude-haiku-4-5, gpt-4o-mini)
+```
+
+"Unplayed" means a test passed without reaching everything on its tape: the code makes fewer calls
+than it did. `--llmtivo-strict` makes that a failure, and
+`@pytest.mark.llmtivo(allow_unplayed=True)` exempts one test. Totals are right under `pytest-xdist`.
+
+Tokens are what the providers reported when the tapes were recorded. To see what they are worth,
+say what you pay, in dollars per million tokens in and out. LLMTivo ships no prices:
+
+```toml
+[tool.pytest.ini_options]
+llmtivo_strict = true
+llmtivo_prices = ["gpt-4o-mini = 0.15 / 0.60"]
+```
+
+## Reading and looking after tapes
+
+```bash
+llmtivo ls                  # every tape: calls, size, age, models
+llmtivo show TAPE           # one tape, as a readable transcript
+llmtivo diff OLD NEW        # what changed between two recordings
+llmtivo scan                # look for secrets; exits 1 if there are any
+llmtivo migrate             # rewrite old tapes in the current, smaller format
+llmtivo prune [--yes]       # list, or delete, tapes whose test no longer exists
+```
+
+Directories default to `tests/cassettes`. `scan` knows the secrets in the current environment, and
+says where one is without printing it. `prune` collects the whole suite to learn which tests exist,
+and refuses if anything narrowed that or failed to import.
+
+Tapes are compressed, so git shows them as binary until told how to read them. Commit this
+`.gitattributes`, and have each reviewer run the second line once:
+
+```
+*.jsonl.zst binary diff=llmtivo
+```
+
+```bash
+git config diff.llmtivo.textconv "llmtivo show"
+```
+
+`git diff` and `git log -p` then show transcripts. GitHub's web view does not run it.
 
 ## LiteLLM: one seam, every provider
 
@@ -179,6 +278,10 @@ points covers them all from one place and a provider it adds arrives for free. B
 are covered, plus LangChain's `ChatLiteLLM`, because an application built on LangChain never calls
 `litellm.completion` directly and patching only the latter would silently record nothing.
 
+Covered: `completion`, `embedding`, `responses`, `text_completion`, `rerank`, `moderation` and
+`anthropic_messages`, each with its async form. Images, speech and transcription are not recorded.
+A function imported by name (`from litellm import completion`) is found in the module holding it.
+
 Sync and async are both handled — an awaited call records the **awaited value**, never the coroutine
 object, and `stream=True` records its chunks. Both layers are patched: `ChatLiteLLM.invoke` calls
 `litellm.completion` underneath, and the inner call is recognised as part of the outer one, so each
@@ -186,6 +289,35 @@ is recorded once.
 
 If neither package is importable it **raises** rather than no-opping: a silent no-op looks exactly
 like a test whose calls were recorded, which is the failure this library exists to prevent.
+
+## Provider SDKs used directly
+
+```python
+from llmtivo.http import patched_http
+
+with patched_http(recorder):
+    OpenAI().responses.create(model="gpt-4o-mini", input="...")
+```
+
+OpenAI, Anthropic, Google and most others send through `httpx` or its continuation, `httpx2`. Both
+are patched at one public method, `Client.send`, and the SDK parses the replayed bytes itself, so
+typed responses, streaming helpers and typed errors work as they do live.
+
+Only requests that ask a model something are recorded, recognised by their path and body, on any
+host. Everything else goes through. `patched_http(recorder, hosts=["gpu-box:8000"])` also records
+everything sent to the hosts it names.
+
+### Bedrock
+
+```python
+from llmtivo.bedrock import patched_bedrock
+
+with patched_bedrock(recorder):
+    boto3.client("bedrock-runtime").converse(modelId=..., messages=[...])
+```
+
+`boto3` has its own HTTP stack, so it has its own seam. Replaying needs no AWS credentials. Other AWS
+services are left alone. `aioboto3` is not covered.
 
 ## LangChain, LangGraph and DeepAgents: also one seam
 
@@ -208,6 +340,8 @@ unchanged. Patching the base class therefore covers every provider at once, incl
 package does not exist yet, and covers models constructed *inside* the code under test — the normal
 case for a graph that builds its own nodes, and something a per-instance wrapper cannot reach.
 
+Text-completion models (`BaseLLM`) are covered the same way.
+
 **Pick this seam, not the LiteLLM one, if your app imports `ChatAnthropic` or `ChatOpenAI`.** Those
 talk to the provider SDK directly and never enter LiteLLM, so the LiteLLM seam would record nothing —
 and the silence would look exactly like a test with no model calls. Which seam an application needs
@@ -221,7 +355,7 @@ breaks out early records only what it consumed; the tape is an account of the ru
 
 A replayed call still goes through LangChain's own `invoke` or `stream`, on a copy of the model that
 answers from the tape. So callbacks fire, usage is counted, and LangGraph's `stream_mode="messages"`
-streams the tokens it streamed when recording. Tool callbacks are not replayed.
+streams the tokens it streamed when recording. Tool and retriever callbacks are not replayed.
 
 Responses replay as the **same type** they were. A cassette is JSON, and the default serialiser turns
 an unknown object into its `repr` — without translation a replayed `AIMessage` arrives as a string
@@ -290,10 +424,20 @@ so both are intercepted and nesting is guarded: the outermost intercepted call r
 one passes through. That is general, not a per-library rule — it covers any layered API without
 having to know each library's internal delegation and re-check it every release.
 
+### Retrievers and rerankers
+
+A retriever may search a hosted index and a reranker is usually a paid call, so both are recorded,
+with their documents. Replaying needs neither the index nor the service.
+
+One that is cheap and local can run for real on every replay, with whatever it calls underneath still
+recorded. Name it by class or class name:
+`patched_langchain(recorder, local_retrievers=["BM25Retriever"])`. For a tape made by 0.1, which did
+not record them, they all run for real.
+
 ## The network guard
 
 `REPLAY` raises on a miss **at the seam**. That covers every client LLMTivo was pointed at, and
-nothing else. A model call that goes *around* the seam — a provider SDK used directly, an embedding
+nothing else. A model call that goes *around* the seam — a provider SDK no seam covers, an embedding
 client nobody patched, an HTTP call inside an agent's tool — reaches the real network from a suite
 reporting itself as replaying. It is billed, it is non-deterministic, and it looks exactly like a
 pass.
@@ -348,7 +492,12 @@ def llmtivo_redact():
 | `cassette` | one tape per test; interaction records |
 | `keys` | request fingerprinting |
 | `keys_v1` | the fingerprint of tapes made before 0.2, frozen |
+| `normalizers` | leaves out of a fingerprint what differs on every run |
+| `differences` | says what changed between two requests |
 | `codec` | responses to JSON and back, as the type they were |
+| `shelf` | stores each message of a tape once |
+| `storable` | a request as it goes on the tape |
+| `memo` | remembers work already done on a message |
 | `errors` | recorded failures, raised again on replay |
 | `redact` | keeps secrets off the tape |
 | `nesting` | tells a call made *inside* another recorded call from one made after it |
@@ -359,24 +508,33 @@ def llmtivo_redact():
 | `replies` | what a recorded answer looks like to the caller |
 | `intercept` | the seam that puts a recorder in front of a real client |
 | `guard` | blocks outbound connections while replaying |
+| `http` | the seam for provider SDKs built on `httpx` |
+| `wire` | which HTTP requests ask a model something, and their bodies |
+| `bedrock` | the seam for Bedrock through `boto3` |
 | `litellm` | the LiteLLM integration — every provider from one patch |
 | `langchain` | the LangChain / LangGraph / DeepAgents integration — one patch on `BaseChatModel` |
 | `langchain_replay` | replays a chat call through LangChain itself, callbacks included |
 | `plugin` | the pytest integration |
+| `reporting`, `usage` | the run summary, and the tokens in it |
+| `cli`, `transcript` | the `llmtivo` command, and a tape as text |
+| `pruning` | finds tapes whose test no longer exists |
 
 ## Integration tests, recorded with LLMTivo itself
 
 `tests/integration/` calls **real** providers — OpenAI, Anthropic, Gemini, DeepSeek, Tavily and a
 live MCP server over stdio — and the tapes are committed. They replay in CI with **no keys and no
-network**, in about three seconds against forty-eight recording.
+network**.
 
 ```bash
 pytest tests/integration                    # replay: free, offline, no keys
 pytest tests/integration --llmtivo=record   # re-record. costs money, needs keys in .env
 ```
 
-They are not excluded by default. Excluding them is how a suite stops noticing that a provider
-changed a response shape — and they found two defects that every fake had hidden:
+A replay checks this library against what a provider really sent. It cannot notice that the provider
+has changed since, so `.github/workflows/dependencies.yml` replays the suite on the newest release of
+every dependency each week and, where the repository has provider keys, records it again.
+
+They found two defects that every fake had hidden:
 
 - **The LiteLLM seam replayed a string.** `litellm.completion` returns a `ModelResponse` object; a
   cassette is JSON, so `default=str` wrote its repr and replay handed back text. The caller's next

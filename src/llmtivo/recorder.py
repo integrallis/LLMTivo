@@ -94,7 +94,7 @@ class Recorder:
     @functools.cached_property
     def predates_retrievers(self) -> bool:
         """Whether this replays a tape made by 0.1, which did not record them."""
-        return self.mode.may_replay and any(item.schema == 1 for item in self.cassette.load())
+        return self.mode.may_replay and any(item.fp == 1 for item in self.cassette.load())
 
     def _drifted(self, test_id: str, recorded: str, asked: str) -> None:
         if self.on_drift:
