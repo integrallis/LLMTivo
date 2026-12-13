@@ -95,6 +95,7 @@ dev = [
     "vulture>=2.10",
 ]
 integration = [
+    "boto3",
     "langchain",
     "langchain-anthropic",
     "langchain-deepseek",

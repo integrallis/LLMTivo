@@ -75,6 +75,12 @@ NOT_ASKED = frozenset(
         "n",
         "stop",
         "stop_sequences",
+        "stopSequences",
+        "maxTokens",
+        "inferenceConfig",
+        "num_predict",
+        "num_ctx",
+        "keep_alive",
         # transport
         "stream_options",
         "timeout",
