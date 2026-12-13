@@ -99,12 +99,15 @@ integration = [
     "langchain-anthropic",
     "langchain-deepseek",
     "langchain-google-genai",
+    "langchain-litellm",
     "langchain-mcp-adapters",
     "langchain-openai",
     "langchain-tavily",
     "langgraph",
     "litellm",
+    "mcp<2",  # the test server uses FastMCP, which 2.x moved
     "python-dotenv",
+    "uvloop; sys_platform != 'win32'",
 ]
 
 [tool.pytest.ini_options]

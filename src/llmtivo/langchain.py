@@ -26,7 +26,9 @@ A cassette is JSON, and `json.dumps(default=str)` turns an unrecognised object i
 Without translation a replayed `AIMessage` arrives as a string and the application's next line —
 `response.content`, `response.tool_calls` — raises `AttributeError`. A replayed response has to be
 the same TYPE the live call returned, so messages are dumped to plain dicts on the way in and
-rebuilt on the way out.
+rebuilt on the way out. See [llmtivo.codec].
+
+Replaying a call, callbacks included, is [llmtivo.langchain_replay].
 """
 
 from __future__ import annotations
@@ -35,13 +37,11 @@ import contextlib
 from collections.abc import Iterable, Iterator
 from typing import Any
 
-from llmtivo.intercept import patched, patched_all
-from llmtivo.recorder import Codec, Recorder
-
-#: The public entry points, all four defined on `BaseChatModel` itself. `batch` is deliberately
-#: absent: it is implemented in terms of `invoke`, so patching it too would record every batched
-#: call twice.
-_METHODS = ("invoke", "ainvoke", "stream", "astream")
+from llmtivo.codec import AUTO
+from llmtivo.intercept import Seam, first_of, patched, patched_all
+from llmtivo.keys import NOT_ASKED, DescribedRequest
+from llmtivo.langchain_replay import ChatSeam, ChatStreamSeam
+from llmtivo.recorder import Recorder  # noqa: TC001 - part of the public signatures
 
 #: The tool entry points, both defined on `BaseTool`. `run`/`arun` are deliberately absent:
 #: `BaseTool.invoke` calls `self.run(...)`, so intercepting both layers would record every tool call
@@ -55,9 +55,12 @@ _TOOL_METHODS = ("invoke", "ainvoke")
 #: why interception is re-entrancy-guarded rather than restricted to one layer.
 _EMBEDDING_METHODS = ("embed_documents", "embed_query", "aembed_documents", "aembed_query")
 
-#: Marks which message class a recorded payload came from, so replay rebuilds the same type. A
-#: chunk replayed as a whole message breaks `+` concatenation in streaming consumers.
-_TYPE_KEY = "__lc_class__"
+#: Translates LangChain messages to and from the JSON on the tape.
+MESSAGE_CODEC = AUTO
+
+
+#: Keyword arguments that are either read separately or no part of the question.
+_NOT_STORED = NOT_ASKED | {"input", "config", "model"}
 
 
 def langchain_request(
@@ -65,22 +68,22 @@ def langchain_request(
 ) -> dict[str, Any]:
     """The request dict for a chat-model call.
 
-    A LangChain chat model keeps its model name on the INSTANCE (`ChatAnthropic(model=...)`) and
-    takes the input as the first positional argument, which may be a string, a message list, or a
-    `PromptValue`. All three are reduced to a JSON-safe shape by the recorder's scrubber.
+    A LangChain chat model keeps its model name on the INSTANCE (`ChatAnthropic(model=...)`), unless
+    the call overrides it, and takes the input as the first positional argument, which may be a
+    string, a message list, or a `PromptValue`. A `PromptValue` is unpacked: its repr includes
+    message ids, which LangGraph makes fresh on every run.
     """
-    model = (
-        getattr(instance, "model", None)
-        or getattr(instance, "model_name", None)
-        or getattr(instance, "_llm_type", None)
-        or ""
-    )
-    request: dict[str, Any] = {"model": str(model)}
-    if args:
-        request["messages"] = args[0]
-    for key in ("tools", "tool_choice", "response_format", "stop"):
-        if key in kwargs:
-            request[key] = kwargs[key]
+    model = first_of(instance, "model", "model_name", "_llm_type")
+    request = DescribedRequest(model=str(kwargs.get("model") or model))
+    request.legacy = {"model": model}
+    prompt = args[0] if args else kwargs.get("input")
+    if prompt is not None:
+        to_messages = getattr(prompt, "to_messages", None)
+        request["messages"] = to_messages() if callable(to_messages) else prompt
+        request.legacy["messages"] = prompt
+    request.update({k: v for k, v in kwargs.items() if k == "stop" or k not in _NOT_STORED})
+    if "tools" in kwargs:
+        request.legacy["tools"] = kwargs["tools"]
     return request
 
 
@@ -207,81 +210,24 @@ def _patched_embeddings(recorder: Recorder, stack: contextlib.ExitStack) -> Iter
             delattr(Embeddings, "__init_subclass__")
 
 
-#: LangGraph's `Command` — what a STATE-MUTATING tool returns instead of a value. It is a dataclass,
-#: so it has no `model_dump`, so it used to fall through to the tape as a plain dict and come back as
-#: one: `TypeError: Tool write_todos returned unexpected type: <class 'dict'>`. Its `update` holds
-#: graph state, which routinely contains messages, so encoding it means recursing.
-_COMMAND_KEY = "__lg_command__"
+#: The public entry points, all four defined on `BaseChatModel` itself. `batch` is deliberately
+#: absent: it is implemented in terms of `invoke`, so patching it too would record every batched
+#: call twice.
+_METHODS: dict[str, type[Seam]] = {
+    "invoke": ChatSeam,
+    "ainvoke": ChatSeam,
+    "stream": ChatStreamSeam,
+    "astream": ChatStreamSeam,
+}
 
 
-def _encode_any(value: Any) -> Any:
-    """`value`, with every message inside it tagged for rebuilding. Containers are walked."""
-    if isinstance(value, dict):
-        return {k: _encode_any(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_encode_any(v) for v in value]
-    return _encode(value)
-
-
-def _decode_any(value: Any) -> Any:
-    """The inverse of [_encode_any][llmtivo.langchain._encode_any]."""
-    if isinstance(value, dict):
-        if _TYPE_KEY in value:
-            return _decode(value)
-        return {k: _decode_any(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_decode_any(v) for v in value]
-    return value
-
-
-def _encode(response: Any) -> Any:
-    """A message (or chunk) as a plain dict, tagged with the class to rebuild it as.
-
-    A `Command` is tagged too, and its state walked, so a state-mutating tool replays as the TYPE the
-    graph requires rather than as the dict it serialises to.
-    """
-    if type(response).__name__ == "Command" and hasattr(response, "update"):
-        return {
-            _COMMAND_KEY: True,
-            "update": _encode_any(getattr(response, "update", None)),
-            "goto": _encode_any(getattr(response, "goto", None)),
-            "graph": getattr(response, "graph", None),
-            "resume": _encode_any(getattr(response, "resume", None)),
-        }
-    dump = getattr(response, "model_dump", None)
-    if dump is None:
-        return response
-    payload = dump(mode="json")
-    payload[_TYPE_KEY] = type(response).__name__
-    return payload
-
-
-def _decode(payload: Any) -> Any:
-    """The inverse of [_encode][llmtivo.langchain._encode].
-
-    An unrecognised class is returned as the raw dict rather than guessed at: handing back the wrong
-    message type would fail later, somewhere unrelated to the cause.
-    """
-    if isinstance(payload, dict) and payload.get(_COMMAND_KEY):
-        from langgraph.types import Command
-
-        return Command(
-            update=_decode_any(payload.get("update")),
-            goto=_decode_any(payload.get("goto")) or (),
-            graph=payload.get("graph"),
-            resume=_decode_any(payload.get("resume")),
-        )
-    if not isinstance(payload, dict) or _TYPE_KEY not in payload:
-        return payload
-    from langchain_core import messages as lc_messages
-
-    fields = {k: v for k, v in payload.items() if k != _TYPE_KEY}
-    cls = getattr(lc_messages, payload[_TYPE_KEY], None)
-    return cls(**fields) if cls is not None else fields
-
-
-#: Translates LangChain messages to and from the JSON on the tape.
-MESSAGE_CODEC = Codec(_encode, _decode)
+def chat_targets(cls: Any) -> list[tuple[Any, ...]]:
+    """The chat entry points of `cls`, each with how to describe, capture and replay it."""
+    return [
+        (cls, name, langchain_request, seam())
+        for name, seam in _METHODS.items()
+        if hasattr(cls, name)
+    ]
 
 
 @contextlib.contextmanager
@@ -303,11 +249,7 @@ def patched_langchain(recorder: Recorder, *, local_tools: Iterable[str] = ()) ->
             "llmtivo.intercept.patched to name the client yourself"
         ) from exc
 
-    targets: list[tuple[Any, ...]] = [
-        (BaseChatModel, name, langchain_request)
-        for name in _METHODS
-        if hasattr(BaseChatModel, name)
-    ]
+    targets = chat_targets(BaseChatModel)
 
     # Tool EXECUTIONS go on the same tape. The model saying "call search" is recorded as `tool_calls`
     # on the message, but the framework then actually RUNS that tool, and that is not a model call —

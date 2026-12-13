@@ -35,10 +35,12 @@ class Mode(StrEnum):
 
     @property
     def may_record(self) -> bool:
+        """Whether a call may reach the model."""
         return self in (Mode.RECORD, Mode.RECORD_NEW, Mode.REPLAY_OR_RECORD)
 
     @property
     def may_replay(self) -> bool:
+        """Whether a call may be answered from the tape."""
         return self in (Mode.RECORD_NEW, Mode.REPLAY, Mode.REPLAY_OR_RECORD)
 
     @property

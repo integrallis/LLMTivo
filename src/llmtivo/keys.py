@@ -4,121 +4,299 @@ A fingerprint is a short, stable digest of what was ASKED. It is never the casse
 [llmtivo.cassette] for why order beats content-hashing); it is the evidence that the recording still
 belongs to the call being replayed.
 
-What goes into it is chosen so that the fingerprint changes when the *meaning* of the call changes
-and not when something incidental does:
+EVERYTHING in the request counts, except what is listed as not being part of the question:
 
-  * the model name — replaying Sonnet's answer for a Haiku call is a different experiment
-  * the messages' roles and content
-  * the tool/function names offered, if any — but not their full schemas, which churn
-  * for a TOOL EXECUTION, the tool's name and the arguments it was given — without these every
-    tool call digests identically, and the answer recorded for one set of arguments would be
-    served for any other
+  * sampling and transport — temperature, max_tokens, timeouts, keys, request ids. A test that
+    retunes temperature has not changed the question it asked.
+  * tool SCHEMAS, which churn. The names of the tools offered do count.
+  * identifiers that are new on every run, such as message and tool-call ids.
 
-Deliberately excluded: temperature, max_tokens, timeouts, api keys, request ids, and any other
-transport or sampling detail. A test that retunes temperature has not changed the question it asked.
+That default used to be the other way round: only `messages` and tool names were read, so a changed
+`system` prompt, Gemini's `contents` or a new `response_format` replayed the old answer in silence.
+An unknown field now causes a drift somebody sees, not a wrong answer nobody does.
+
+## Versions
+
+Each interaction records which algorithm digested it. A tape made by an older llmtivo is compared
+with the OLD algorithm, so improving this module never tells anyone their prompt changed.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import enum
 import hashlib
-import json
 import re
+from collections.abc import Callable
 from typing import Any
 
-_WS = re.compile(r"\s+")
+from llmtivo.keys_v1 import (
+    digest,
+    fingerprint_v1,
+    messages_v1,
+    normalize,
+    stable,
+)
+
+__all__ = ["VERSION", "DescribedRequest", "fingerprint", "fingerprint_v1", "is_runnable_config"]
+
+#: The algorithm [fingerprint][llmtivo.keys.fingerprint] implements. 1 is everything before 0.2.
+VERSION = 2
+
+#: Request fields that are not part of the question.
+NOT_ASKED = frozenset(
+    {
+        # sampling
+        "temperature",
+        "top_p",
+        "top_k",
+        "max_tokens",
+        "max_completion_tokens",
+        "max_output_tokens",
+        "maxOutputTokens",
+        "topP",
+        "topK",
+        "seed",
+        "frequency_penalty",
+        "presence_penalty",
+        "logit_bias",
+        "logprobs",
+        "top_logprobs",
+        "n",
+        "stop",
+        "stop_sequences",
+        # transport
+        "stream_options",
+        "timeout",
+        "request_timeout",
+        "http_options",
+        "max_retries",
+        "num_retries",
+        "service_tier",
+        "parallel_tool_calls",
+        "user",
+        "safety_identifier",
+        "prompt_cache_key",
+        "prompt_cache_retention",
+        "metadata",
+        "store",
+        "headers",
+        "extra_headers",
+        "extra_query",
+        "api_key",
+        "api_base",
+        "base_url",
+        "api_version",
+        "client",
+        "http_client",
+        "run_id",
+        "request_id",
+        # observers
+        "callbacks",
+        "run_manager",
+        "logger_fn",
+        # how a test asks LiteLLM for a canned answer
+        "mock_response",
+    }
+)
+
+#: Fields with a digest of their own, below.
+_HANDLED = frozenset({"model", "messages", "tools", "texts", "embedding", "tool", "args", "kwargs"})
+
+#: Message fields that differ between two identical runs, or only describe delivery.
+_MESSAGE_NOISE = frozenset(
+    {"role", "content", "id", "call_id", "tool_call_id", "status", "cache_control"}
+    | {"annotations", "provider_specific_fields"}
+)
+
+#: What a LangChain `RunnableConfig` may hold: how to run the call, never what it asks.
+_RUNNABLE_CONFIG = frozenset(
+    {"tags", "metadata", "callbacks", "run_name", "max_concurrency", "recursion_limit"}
+    | {"configurable", "run_id"}
+)
+
+#: The memory address in a default `repr`, different in every process.
+_ADDRESS = re.compile(r" at 0x[0-9a-fA-F]+")
 
 
-def _normalize(text: str) -> str:
-    """Collapse whitespace — a reformatted template is not a different question.
+class DescribedRequest(dict[str, Any]):
+    """A request that also knows how an older llmtivo would have described it, so that old tapes
+    are still recognised."""
 
-    Prompts live in Jinja files that get re-wrapped and re-indented constantly. Without this, a
-    cosmetic edit invalidates a cassette and bills a re-record for a prompt whose MEANING never
-    changed. Semantic edits still change the digest, which is the whole point.
-    """
-    return _WS.sub(" ", text).strip()
+    legacy: dict[str, Any]
 
 
-#: Characters of the digest kept. 16 hex chars ≈ 64 bits: collision-free at any test-suite scale,
-#: short enough to eyeball in a cassette.
-WIDTH = 16
+def is_runnable_config(value: Any) -> bool:
+    """Whether `value` is a LangChain `RunnableConfig`, which says how to run a call."""
+    return isinstance(value, dict) and bool(value) and _RUNNABLE_CONFIG.issuperset(value)
 
 
-def _content_of(value: Any) -> str:
-    """Canonical text for a message's content, whatever shape it arrives in.
+def _dumped(value: Any) -> Any:
+    """An SDK object as its fields; anything else, a CLASS of SDK object included, as it is."""
+    dump = None if isinstance(value, (dict, type)) else getattr(value, "model_dump", None)
+    return dump(exclude_none=True) if callable(dump) else value
 
-    Content is not always a string: Anthropic returns a LIST OF BLOCKS for tool use, and multimodal
-    messages carry lists everywhere. `str()` on those digests the Python REPR, whose dict key order
-    is insertion order — so the same content, having been through JSON on its way to a cassette,
-    orders its keys differently and hashes differently. Every replayed multi-turn agent run then
-    drifts at the turn that quotes a previous structured response: the model behaved identically and
-    the tape gets thrown away regardless. Sorted-key JSON is stable across that round trip.
-    """
+
+def _describe(value: Any) -> Any:
+    """A stable view of anything that is not JSON already."""
+    if isinstance(value, (bytes, bytearray)):
+        return f"sha256:{hashlib.sha256(value).hexdigest()}"
+    if isinstance(value, enum.Enum):
+        return _meaning(value.value)
+    if isinstance(value, type):
+        # a structured-output schema
+        to_schema: Callable[[], Any] | None = getattr(value, "model_json_schema", None)
+        return [value.__qualname__, _meaning(to_schema())] if to_schema else value.__qualname__
+    if (fields := _dumped(value)) is not value:
+        return _meaning(fields)
+    if dataclasses.is_dataclass(value):
+        return {f.name: _meaning(getattr(value, f.name)) for f in dataclasses.fields(value)}
+    if callable(value) and hasattr(value, "__qualname__"):
+        return value.__qualname__
+    return _ADDRESS.sub("", str(value))
+
+
+def _meaning(value: Any) -> Any:
+    """A JSON-safe view of `value` in which only a change of meaning is a change.
+
+    Nothing nested is dropped: in a schema, `"additionalProperties": false` is not the same as
+    saying nothing."""
     if isinstance(value, str):
-        return _normalize(value)
-    if isinstance(value, (dict, list, tuple)):
-        return _normalize(json.dumps(_stable(value), separators=(",", ":"), sort_keys=True))
-    return _normalize(str(value))
+        return normalize(value)
+    if value is None or isinstance(value, (int, float)):
+        return value
+    if isinstance(value, dict):
+        return {str(k): _meaning(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_meaning(v) for v in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted((_meaning(v) for v in value), key=repr)
+    return _describe(value)
 
 
-def _messages_of(request: dict[str, Any]) -> list[dict[str, str]]:
-    """The role/content pairs, however the caller spelled them."""
-    raw = request.get("messages") or request.get("input") or []
-    if isinstance(raw, str):
-        return [{"role": "user", "content": _normalize(raw)}]
-    out: list[dict[str, str]] = []
-    for m in raw:
-        if isinstance(m, dict):
-            out.append(
-                {"role": str(m.get("role", "")), "content": _content_of(m.get("content", ""))}
-            )
-        else:  # a LangChain message object, or anything else with .content
-            role = getattr(m, "type", None) or getattr(m, "role", "") or m.__class__.__name__
-            out.append({"role": str(role), "content": _content_of(getattr(m, "content", m))})
+def _absent(value: Any) -> bool:
+    """`tools=[]` and leaving the argument out ask the same thing. `think=False` does not."""
+    return value is None or (isinstance(value, (str, list, dict)) and not value)
+
+
+def _fields_of(message: Any) -> dict[str, Any]:
+    """A message object's fields beyond role and content."""
+    if hasattr(message, "response_metadata"):  # LangChain: the rest is bookkeeping
+        return {"tool_calls": getattr(message, "tool_calls", None)}
+    fields = _dumped(message)
+    return fields if isinstance(fields, dict) else {}
+
+
+def _tool_calls(calls: Any) -> Any:
+    """What was called and with what. The call's own id is new every time."""
+    if not isinstance(calls, (list, tuple)):
+        return _meaning(calls)
+    out = []
+    for call in calls:
+        fields = _dumped(call)
+        if isinstance(fields, dict):
+            fields = {k: v for k, v in fields.items() if k not in ("id", "index", "type")}
+        out.append(_meaning(fields))
     return out
 
 
-def _tool_names(request: dict[str, Any]) -> list[str]:
+def _message(message: Any, basic: dict[str, str]) -> dict[str, Any]:
+    """`basic` (role and content, as ever) plus whatever else the message says."""
+    fields = message if isinstance(message, dict) else _fields_of(message)
+    more = {
+        k: _tool_calls(v) if k == "tool_calls" else _meaning(v)
+        for k, v in fields.items()
+        if k not in _MESSAGE_NOISE and not _absent(v) and (k, v) != ("type", "message")
+    }
+    return {**basic, "more": more} if more else dict(basic)
+
+
+def _messages(request: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = request.get("messages") or request.get("input") or []
+    convert: Any = getattr(raw, "to_messages", None)
+    if callable(convert):  # a LangChain PromptValue
+        raw = convert()
+    if not isinstance(raw, (str, list, tuple)):
+        raw = [raw]
+    basics = messages_v1({"messages": raw})
+    if isinstance(raw, str):
+        return list(basics)
+    return [_message(m, basic) for m, basic in zip(raw, basics, strict=True)]
+
+
+def _read(tool: Any, *names: str) -> Any:
+    """The first of `names` that `tool` has, as a key or as an attribute."""
+    if isinstance(tool, dict):
+        return next((tool[name] for name in names if tool.get(name)), None)
+    return next((found for name in names if (found := getattr(tool, name, None))), None)
+
+
+def _tool_name(tool: Any) -> Any:
+    if not isinstance(tool, dict):
+        return _read(tool, "name", "__name__")
+    function = tool.get("function")
+    # a hosted tool such as `{"type": "web_search"}` is named by its type
+    return _read(function if isinstance(function, dict) else tool, "name") or tool.get("type")
+
+
+def _tool_names(tools: Any) -> list[str]:
+    """The names offered, however the provider nests them."""
+    if not isinstance(tools, (list, tuple)):
+        tools = [tools] if tools else []
     names: list[str] = []
-    for t in request.get("tools") or []:
-        if isinstance(t, dict):
-            fn = t.get("function") if isinstance(t.get("function"), dict) else t
-            name = fn.get("name") if isinstance(fn, dict) else None
-            if name:
-                names.append(str(name))
-        elif (name := getattr(t, "name", None)) is not None:
+    for tool in tools:
+        if declared := _read(tool, "function_declarations", "functionDeclarations"):  # Gemini
+            names += _tool_names(list(declared))
+        elif name := _tool_name(tool):
             names.append(str(name))
     return sorted(names)
 
 
-def fingerprint(request: dict[str, Any]) -> str:
-    """A stable digest of the request's MEANING (see the module docstring for what counts)."""
+def _is_question(key: str, value: Any, request: dict[str, Any]) -> bool:
+    """Whether a field says something about what was asked that nothing else has covered."""
+    if key in _HANDLED or key in NOT_ASKED or _absent(value) or is_runnable_config(value):
+        return False
+    if key == "stream":
+        return value is not False  # every API's default
+    # without `messages`, the input was digested as the messages
+    return key != "input" or bool(request.get("messages"))
+
+
+def _options(value: Any) -> Any:
+    """A field's value. Gemini keeps its sampling, and its tools, INSIDE `config`."""
+    value = _dumped(value)
+    if not isinstance(value, dict):
+        return value
+    return {
+        k: _tool_names(v) if k == "tools" else v
+        for k, v in value.items()
+        if k not in NOT_ASKED and not _absent(v)
+    }
+
+
+def _extras(request: dict[str, Any]) -> dict[str, Any]:
+    """Every other field that is part of the question."""
+    asked = {k: _options(v) for k, v in request.items() if _is_question(k, v, request)}
+    return {k: _meaning(v) for k, v in asked.items() if v != {}}
+
+
+def fingerprint(request: dict[str, Any], scrub: Callable[[Any], Any] | None = None) -> str:
+    """A stable digest of the request's MEANING (see the module docstring for what counts).
+
+    `scrub` redacts what is digested. A secret that a tool returned is already redacted when replay
+    quotes it in the next prompt, so recording has to digest that prompt the way it will look."""
     material: dict[str, Any] = {
         "model": str(request.get("model", "")),
-        "messages": _messages_of(request),
-        "tools": _tool_names(request),
+        "messages": _messages(request),
+        "tools": _tool_names(request.get("tools")),
     }
-    # added only when present, so a chat call's digest is unchanged by tools existing as a concept
-    # — a gratuitous change here would invalidate every cassette already committed
+    # added only when present, so a plain chat call digests exactly as it always has
     if "texts" in request:  # an embedding: the texts ARE the question
-        material["texts"] = _stable(request.get("texts"))
+        material["texts"] = stable(request.get("texts"))
     if "tool" in request:
         material["tool"] = str(request.get("tool", ""))
-        material["args"] = _stable(request.get("args"))
-        material["kwargs"] = _stable(request.get("kwargs"))
-    return _digest(material)
-
-
-def _stable(value: Any) -> Any:
-    """A JSON-safe, order-stable view of tool arguments."""
-    if isinstance(value, dict):
-        return {str(k): _stable(v) for k, v in sorted(value.items())}
-    if isinstance(value, (list, tuple)):
-        return [_stable(v) for v in value]
-    if isinstance(value, (str, int, float, bool, type(None))):
-        return value
-    return str(value)
-
-
-def _digest(material: dict[str, Any]) -> str:
-    blob = json.dumps(material, separators=(",", ":"), sort_keys=True)
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:WIDTH]
+        material["args"] = stable(request.get("args"))
+        material["kwargs"] = stable(request.get("kwargs"))
+    if extras := _extras(request):
+        material["extras"] = extras
+    return digest(scrub(material) if scrub else material)

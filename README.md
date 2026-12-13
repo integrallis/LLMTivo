@@ -48,8 +48,9 @@ this entirely, which is the main reason to record model output rather than mock 
 
 The cost is that order alone cannot notice the code changed underneath the tape — reorder two calls
 and each silently replays the other's answer. So every interaction also stores a **fingerprint** of
-the request it was recorded for, covering the model, the messages and any tool names, but *not*
-temperature, max tokens or transport details. Whitespace is normalised, so re-wrapping a Jinja
+the request it was recorded for, covering everything that was asked — the model, the messages, system
+prompts, tool calls and their results, tool names, response schemas — but *not* temperature, max
+tokens or transport details. Whitespace is normalised, so re-wrapping a Jinja
 template is not a new question.
 
 Order **addresses** an interaction; the fingerprint **validates** it. They have to match. A response
@@ -63,6 +64,13 @@ That tail matters: in an agentic loop call N+1's prompt contains call N's respon
 re-answered every later recording is a reply to a branch that no longer happens.
 
 Order brings resilience. The fingerprint brings accuracy. Neither is enough by itself.
+
+A failure is recorded too. A 404 or a rate limit the application recovers from replays as the same
+exception type, so retry and fallback logic replays with it.
+
+Tapes recorded before fingerprints covered all of this still replay, checked the way they were
+recorded. A `LegacyTapeWarning` names each one whose request says more than its fingerprint could
+see; re-record it to have the rest checked.
 
 ### Concurrency
 
@@ -111,7 +119,11 @@ JSON Lines rather than one document because recording **appends**. Each interact
 frame, so a run that dies halfway leaves every earlier interaction intact and replayable — zstd
 decodes concatenated frames as a single stream, so appending stays a plain `open(..., "ab")`.
 
-Nothing is lossy: a replayed response is byte-for-byte what the model returned.
+A replayed response is what the model returned, apart from [secrets](#secrets). A file cut off
+mid-write keeps every complete interaction, with a warning.
+
+A custom store may also implement `replace(source, target)`, which puts a finished recording in
+place in one step. Without it the lines are copied.
 
 ## pytest
 
@@ -123,15 +135,25 @@ The plugin registers itself, so the `llmtivo` fixture is available with no conft
 
 ```python
 def test_the_build(llmtivo):
-    with llmtivo.patch(ChatAnthropic, "invoke"):
+    with llmtivo.langchain():
         assert build() == expected
 ```
+
+`llmtivo.litellm()` does the same for LiteLLM, and `llmtivo.patch(Completions, "create")` for any
+other client. Responses come back as the type they were: SDK objects, messages, streams.
 
 ```bash
 pytest                        # replay — the default, CI-safe, costs nothing
 pytest --llmtivo=record-new    # record only the tests with no tape yet
 pytest --llmtivo=record        # re-record everything. costs money.
 ```
+
+**A recording replaces the tape only if the test passes**, its teardown included. A run that fails,
+is skipped or is interrupted leaves the committed tape exactly as it was.
+
+**A miss the application swallowed still fails the test.** An `except Exception` around a model call
+catches a cassette miss as readily as a provider error. A test that means to provoke one says so with
+`@pytest.mark.llmtivo(allow_violations=True)`.
 
 `@pytest.mark.llmtivo("off")` overrides one test. `--llmtivo-dir` moves the tapes. Interception
 patches one method on one class for the duration of a test and restores it unconditionally — no
@@ -158,9 +180,9 @@ are covered, plus LangChain's `ChatLiteLLM`, because an application built on Lan
 `litellm.completion` directly and patching only the latter would silently record nothing.
 
 Sync and async are both handled — an awaited call records the **awaited value**, never the coroutine
-object. Only the high-level layer is patched: `ChatLiteLLM.invoke` calls `litellm.completion`
-underneath, so patching both would record every call twice and replay the inner recording to the
-outer caller.
+object, and `stream=True` records its chunks. Both layers are patched: `ChatLiteLLM.invoke` calls
+`litellm.completion` underneath, and the inner call is recognised as part of the outer one, so each
+is recorded once.
 
 If neither package is importable it **raises** rather than no-opping: a silent no-op looks exactly
 like a test whose calls were recorded, which is the failure this library exists to prevent.
@@ -197,6 +219,10 @@ yields nothing. The chunks are what happened, so the chunks are what is recorded
 they arrive, so a streamed test still observes streaming rather than one late burst. A consumer that
 breaks out early records only what it consumed; the tape is an account of the run.
 
+A replayed call still goes through LangChain's own `invoke` or `stream`, on a copy of the model that
+answers from the tape. So callbacks fire, usage is counted, and LangGraph's `stream_mode="messages"`
+streams the tokens it streamed when recording. Tool callbacks are not replayed.
+
 Responses replay as the **same type** they were. A cassette is JSON, and the default serialiser turns
 an unknown object into its `repr` — without translation a replayed `AIMessage` arrives as a string
 and the next line, `response.content` or `response.tool_calls`, raises `AttributeError`. Messages are
@@ -224,6 +250,10 @@ that reaches a chat-model seam. It is recorded anyway, because a tool that hits 
 non-deterministic on every replay, and its result feeds the next prompt: a drifting tool invalidates
 the tape of a model that behaved identically. Replaying serves the recorded result **without running
 the tool**, so side effects happen once, when recording.
+
+Some tools are only their side effect: one that writes a file has to write it on replay too. Name
+those in `local_tools`, as in `patched_langchain(recorder, local_tools=["write_file"])`, and they run
+every time. Model calls made *inside* a local tool are still recorded and replayed.
 
 A tool execution is addressed by the tool's name and the arguments it was given, both fingerprinted —
 different arguments are a different question, and the recorded answer is not served for them.
@@ -275,11 +305,15 @@ network is blocked — api.openai.com was contacted while replaying. Some call i
 through LLMTivo, so it would hit the real API and be billed.
 ```
 
-This follows from the mode rather than a flag — an opt-in guard is one nobody sets. Only `connect`
-and `connect_ex` are patched, never `socket.socket` itself, so local services keep working: a suite
-legitimately talks to a database or a fixture server, and blocking those would turn a guard against
-surprise *spending* into a guard against testing. Loopback is always allowed;
-`--llmtivo-allowed-hosts` adds more.
+This follows from the mode rather than a flag — an opt-in guard is one nobody sets. `record-new` on a
+test that has a tape is a replay, and is guarded like one. Connecting and name resolution are
+patched, never `socket.socket` itself, so local services keep working: a suite legitimately talks to
+a database or a fixture server, and blocking those would turn a guard against surprise *spending*
+into a guard against testing. Loopback and Unix sockets are always allowed;
+`--llmtivo-allowed-hosts` adds more, by name or address.
+
+It covers asyncio and uvloop. It cannot see a client with its own network stack (gRPC, or anything in
+Rust or Go), a subprocess, or a connection that was already open.
 
 ## Secrets
 
@@ -291,9 +325,20 @@ because one is not enough:
   objects that would not serialise anyway.
 - **By value** — key-name filtering does nothing for a credential interpolated into a prompt, a
   system message or a URL, which is just *text* in `messages`. Every value in the environment under
-  a `*_API_KEY` / `*_TOKEN` / `*_SECRET` / `*_PASSWORD` name is substituted with `<REDACTED>`
-  wherever it appears, at any depth. No configuration needed to be right on the first run — the run
-  that records the tape you commit.
+  a credential-like name (`*_API_KEY`, `*_TOKEN`, `*_SECRET*`, `*_PASSWORD`, `*_PAT` and so on), and
+  every password inside a connection URL, is substituted with `<REDACTED>` wherever it appears: in
+  requests, responses, bytes, errors, and streams that split it across chunks. No configuration needed to be
+  right on the first run — the run that records the tape you commit.
+
+Anything else that should not be committed, such as personal data, is yours to name. Override the
+`llmtivo_redact` fixture with a function that rewrites each string before it is stored. Requests are
+fingerprinted as rewritten, so it must leave its own output unchanged:
+
+```python
+@pytest.fixture(scope="session")
+def llmtivo_redact():
+    return lambda text: EMAIL.sub("<email>", text)
+```
 
 ## Layout
 
@@ -302,12 +347,21 @@ because one is not enough:
 | `store` | where tapes live — `FileStore` (default), `MemoryStore`, or your own |
 | `cassette` | one tape per test; interaction records |
 | `keys` | request fingerprinting |
+| `keys_v1` | the fingerprint of tapes made before 0.2, frozen |
+| `codec` | responses to JSON and back, as the type they were |
+| `errors` | recorded failures, raised again on replay |
+| `redact` | keeps secrets off the tape |
+| `nesting` | tells a call made *inside* another recorded call from one made after it |
 | `modes` | the modes and what each promises on a miss |
-| `recorder` | the state machine, testable without patching anything |
+| `recorder` | the way in: one call answered from tape or performed, testable without patching |
+| `playback` | which recording answers a call; misses and drift |
+| `taking` | writes a live call to the tape, however it ended |
+| `replies` | what a recorded answer looks like to the caller |
 | `intercept` | the seam that puts a recorder in front of a real client |
 | `guard` | blocks outbound connections while replaying |
 | `litellm` | the LiteLLM integration — every provider from one patch |
 | `langchain` | the LangChain / LangGraph / DeepAgents integration — one patch on `BaseChatModel` |
+| `langchain_replay` | replays a chat call through LangChain itself, callbacks included |
 | `plugin` | the pytest integration |
 
 ## Integration tests, recorded with LLMTivo itself

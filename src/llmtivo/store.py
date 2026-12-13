@@ -33,6 +33,7 @@ concatenated frames as a single stream, so appending stays a plain `open(..., "a
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
@@ -41,10 +42,17 @@ import zstandard as zstd
 #: The compression level. See the table above — the knee of the curve for this workload.
 LEVEL = 9
 
+#: Ends the name of a recording in progress. `~` cannot occur in a cassette name, so this can never
+#: be mistaken for a test's own tape.
+PARTIAL = "~partial"
+
 
 @runtime_checkable
 class CassetteStore(Protocol):
-    """Where cassettes live. Implement this to back cassettes with a database or object store."""
+    """Where cassettes live. Implement this to back cassettes with a database or object store.
+
+    A store MAY also offer `replace(source, target)`, renaming one cassette over another in a single
+    step. It is what makes finishing a recording atomic; without it the lines are copied."""
 
     def exists(self, name: str) -> bool:
         """Whether a cassette has been recorded under `name`."""
@@ -90,38 +98,70 @@ class FileStore:
     def __init__(self, root: Path | str, level: int = LEVEL) -> None:
         self.root = Path(root)
         self.level = level
+        #: Cassettes whose last write was cut short, and the lines that survived it.
+        self._torn: dict[str, list[str]] = {}
 
     def _path(self, name: str) -> Path:
+        if name.endswith(PARTIAL):  # kept out of `*.jsonl.zst`, so it never looks like a tape
+            return self.root / f"{name.removesuffix(PARTIAL)}{self.SUFFIX}.partial"
         return self.root / f"{name}{self.SUFFIX}"
 
     def exists(self, name: str) -> bool:
+        """Whether there is a cassette called `name`."""
         return self._path(name).is_file()
 
     def read_lines(self, name: str) -> list[str]:
+        """Every complete line. A final frame cut short by a crash is dropped, with a warning."""
         path = self._path(name)
         if not path.is_file():
             return []
-        dctx = zstd.ZstdDecompressor()
-        with path.open("rb") as fh:
-            # read_across_frames: an appended cassette is N concatenated frames, one per interaction
-            raw = dctx.stream_reader(fh, read_across_frames=True).read()
-        return [line for line in raw.decode("utf-8").splitlines() if line.strip()]
+        rest, text, torn = path.read_bytes(), b"", False
+        while rest and not torn:
+            # one frame at a time: an appended cassette is N of them, one per interaction
+            frame = zstd.ZstdDecompressor().decompressobj()
+            data = frame.decompress(rest)
+            torn, rest = not frame.eof, frame.unused_data
+            text += data[: data.rfind(b"\n") + 1] if torn else data
+        lines = [line for line in text.decode("utf-8").split("\n") if line.strip()]
+        self._torn.pop(name, None)
+        if torn:
+            self._torn[name] = lines
+            warnings.warn(
+                f"{path} ends mid-write; kept the {len(lines)} complete interaction(s) before it",
+                stacklevel=2,
+            )
+        return lines
 
     def append_line(self, name: str, line: str) -> None:
+        """Add one line as a frame of its own, first repairing a tape that was cut short."""
         self.root.mkdir(parents=True, exist_ok=True)
+        if (survivors := self._torn.pop(name, None)) is not None:
+            # a frame written after a torn one makes the WHOLE file undecodable
+            self.delete(name)
+            for survivor in survivors:
+                self.append_line(name, survivor)
         frame = zstd.ZstdCompressor(level=self.level).compress((line + "\n").encode("utf-8"))
         with self._path(name).open("ab") as fh:
             fh.write(frame)
 
     def delete(self, name: str) -> None:
+        """Remove the cassette, if there is one."""
+        self._torn.pop(name, None)
         self._path(name).unlink(missing_ok=True)
 
+    def replace(self, source: str, target: str) -> None:
+        """Rename one cassette over another, atomically."""
+        self._torn.pop(target, None)
+        self._path(source).replace(self._path(target))
+
     def names(self) -> list[str]:
+        """Every finished cassette, sorted."""
         if not self.root.is_dir():
             return []
         return sorted(p.name[: -len(self.SUFFIX)] for p in self.root.glob(f"*{self.SUFFIX}"))
 
     def size_bytes(self, name: str) -> int:
+        """Size on disk, or 0."""
         path = self._path(name)
         return path.stat().st_size if path.is_file() else 0
 
@@ -155,8 +195,11 @@ class MemoryStore:
     def delete(self, name: str) -> None:
         self._data.pop(name, None)
 
+    def replace(self, source: str, target: str) -> None:
+        self._data[target] = self._data.pop(source)
+
     def names(self) -> list[str]:
-        return sorted(self._data)
+        return sorted(n for n in self._data if not n.endswith(PARTIAL))
 
     def size_bytes(self, name: str) -> int:
         return sum(len(line) + 1 for line in self._data.get(name, []))
