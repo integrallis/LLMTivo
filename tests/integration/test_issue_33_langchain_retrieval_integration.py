@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from langchain_ollama import OllamaLLM
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 
 from llmtivo import FileStore, Mode, Recorder
+from llmtivo.cli import main
 from llmtivo.guard import blocked_network
 from llmtivo.langchain import patched_langchain
 
@@ -114,10 +116,14 @@ def test_a_text_completion_model_replays(llmtivo):
     assert replayed == live
 
 
-def test_a_tape_from_before_retrievers_were_recorded_still_replays():
+@pytest.mark.parametrize("migrated", [False, True])
+def test_a_tape_from_before_retrievers_were_recorded_still_replays(migrated, tmp_path):
     """Recorded from OpenAI by llmtivo 0.1.7 itself, which saw only the embedding a retriever asks
     for. Never re-record it."""
-    recorder = Recorder(FileStore(LEGACY), "retriever-0.1.7", mode=Mode.REPLAY)
+    shutil.copy(LEGACY / "retriever-0.1.7.jsonl.zst", tmp_path)
+    if migrated:
+        assert main(["migrate", str(tmp_path)]) == 0
+    recorder = Recorder(FileStore(tmp_path), "retriever-0.1.7", mode=Mode.REPLAY)
     with patched_langchain(recorder), blocked_network():
         index = InMemoryVectorStore(OpenAIEmbeddings(model="text-embedding-3-small"))
         index.add_texts(["Cats eat meat and fish.", "Cows eat grass."])

@@ -16,14 +16,41 @@ All notable changes to this project are documented here. The format follows
 - A re-recorded tape gets a new file name ending in a short hash. The old file is still read until
   then, and a warning says when it can be deleted.
 - `Cassette.get` and `Cassette.truncate_from` are gone; use `load` and `rewrite`.
+- LangChain retrievers and rerankers are now recorded. Tapes from 0.1 replay as they did. Name the
+  ones that should keep running in `local_retrievers`.
 
 ### Added
 
+- `llmtivo.http()`: provider SDKs used directly (OpenAI, Anthropic, Gemini, Ollama and others built
+  on `httpx` or `httpx2`), streaming included. (#26)
+- `llmtivo.bedrock()`: Bedrock through `boto3`. (#27)
+- LiteLLM's `responses`, `text_completion`, `rerank`, `moderation` and `anthropic_messages`, sync and
+  async, and functions imported by name. (#28)
+- LangChain retrievers, rerankers and text-completion models. (#33)
+- Normalizers, for prompts that differ on every run: the `llmtivo_normalizers` fixture, with `UUIDS`,
+  `ISO_DATES` and `PYTEST_TMP` ready made. (#30)
+- A drift error says what changed in the request. (#30)
+- The `llmtivo` command: `ls`, `show`, `diff`, `scan`, `migrate` and `prune`. With it, `git diff` can
+  show tapes. (#31)
+- The test summary counts what was replayed, recorded, drifted and left unplayed, and the tokens on
+  tape, also under `pytest-xdist`. `--llmtivo-strict` fails tests that leave recordings unplayed, and
+  `llmtivo_prices` adds cost. (#32)
+- Python 3.14 is supported and tested, as are the lowest dependency versions declared. A weekly job
+  tests the newest. (#29)
 - `llmtivo.langchain()` and `llmtivo.litellm()` on the pytest fixture, and `codec=` on `patch`,
   `patch_all` and `call`.
 - The `llmtivo_redact` fixture, to rewrite text before it is stored.
 - `Recorder.violations`, `LegacyTapeWarning`, `UnrecordableResponse`, `UnsupportedTape` and
   `ReplayedError`.
+
+### Changed
+
+- A tape stores each message once, so its size and the time to record and replay it grow with the
+  conversation rather than its square. A 400-turn agent went from 216.7 MB to 1.33 MB uncompressed,
+  and from 22.8 s to 0.54 s to record. (#23, #25)
+- Embeddings that are exactly float32 are stored as such, in less than half the space. (#24)
+- Refreshed the development lockfile, clearing known advisories in `aiohttp`, `PyJWT` and others.
+  Thanks to @Eric-Kambire for the report. (#36)
 
 ### Fixed
 
