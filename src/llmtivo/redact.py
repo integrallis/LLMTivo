@@ -242,6 +242,11 @@ def _map_bytes(value: Any, change: Callable[[dict[Any, Any]], dict[Any, Any]]) -
     return value
 
 
+def is_credential(name: Any) -> bool:
+    """Whether a field or parameter of this name holds a credential."""
+    return _name(name) in _CREDENTIAL_KEYS
+
+
 def _name(key: Any) -> str:
     return str(key).lower().replace("-", "_")
 

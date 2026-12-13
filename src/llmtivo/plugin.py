@@ -128,6 +128,12 @@ class LLMTivo:
 
         return patched_litellm(self.recorder)
 
+    def http(self, *, hosts: Iterable[str] = ()) -> AbstractContextManager[Recorder]:
+        """Intercept provider SDKs used directly: OpenAI, Anthropic, Gemini, Mistral, Ollama, …"""
+        from llmtivo.http import patched_http
+
+        return patched_http(self.recorder, hosts=hosts)
+
     def call(self, request: dict[str, Any], perform: Any, *, codec: Codec = AUTO) -> Any:
         """Route one call by hand, when patching is not the right tool."""
         return self.recorder.call(request, perform, codec=codec)
