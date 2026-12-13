@@ -12,6 +12,7 @@ the recording that answers a call, [llmtivo.replies] turns it back into what the
 from __future__ import annotations
 
 import contextlib
+import functools
 import inspect
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
 from typing import Any
@@ -89,6 +90,11 @@ class Recorder:
     def violations(self) -> list[Exception]:
         """Every refusal so far, including any the application caught and ignored."""
         return self._playback.violations
+
+    @functools.cached_property
+    def predates_retrievers(self) -> bool:
+        """Whether this replays a tape made by 0.1, which did not record them."""
+        return self.mode.may_replay and any(item.schema == 1 for item in self.cassette.load())
 
     def _drifted(self, test_id: str, recorded: str, asked: str) -> None:
         if self.on_drift:

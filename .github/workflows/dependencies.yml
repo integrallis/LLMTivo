@@ -1,0 +1,90 @@
+name: Dependencies
+
+# CI installs from `uv.lock`, so it says nothing about what `pip install llmtivo` gives a user today.
+# This asks, every week: does the newest release of everything still work, and do the providers
+# still answer the way the committed tapes say they do? Either failing opens an issue.
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  newest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v3
+      - name: Install the newest release of everything
+        run: |
+          uv sync --upgrade --group dev --group integration --python 3.13
+          uv pip list
+      - name: Replay the suite
+        env:
+          ANTHROPIC_API_KEY: ""
+          OPENAI_API_KEY: ""
+        run: uv run --no-sync pytest tests/ -q
+
+  # A replayed tape CANNOT notice that a provider changed its format: it replays the old one. Only
+  # asking again can. The tapes made here are thrown away.
+  #
+  # What bounds the cost: the smallest model of each provider, answers of a few words, one attempt,
+  # and the time limit. A full run uses about 12,000 tokens.
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+      TAVILY_API_KEY: ${{ secrets.TAVILY_API_KEY }}
+    steps:
+      - name: Check that there are keys
+        id: keys
+        run: |
+          for name in OPENAI ANTHROPIC GEMINI DEEPSEEK TAVILY; do
+            key="${name}_API_KEY"
+            if [ -z "${!key}" ]; then
+              echo "::warning::The ${key} secret is not set, so no provider was asked anything."
+              exit 0
+            fi
+          done
+          echo "present=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        if: steps.keys.outputs.present
+      - uses: astral-sh/setup-uv@v3
+        if: steps.keys.outputs.present
+      - name: Record the integration tests again
+        if: steps.keys.outputs.present
+        run: |
+          uv sync --group dev --group integration --python 3.13
+          uv run pytest tests/integration -q --llmtivo=record -m "not local_server" --timeout=120
+
+  report:
+    needs: [newest, live]
+    if: failure() && github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue, unless one is open already
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TITLE: The weekly dependency check is failing
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          NEWEST: ${{ needs.newest.result }}
+          LIVE: ${{ needs.live.result }}
+        run: |
+          body="Newest dependencies: ${NEWEST}. Live providers: ${LIVE}. See ${RUN}"
+          open=$(gh issue list --state open --search "in:title \"${TITLE}\"" --json number -q '.[0].number')
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --body "$body"
+          else
+            gh issue create --title "$TITLE" --body "$body"
+          fi

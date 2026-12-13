@@ -310,6 +310,7 @@ def test_a_state_mutating_tool_replays_as_a_Command_not_a_dict():
     came back as one — `TypeError: Tool write_todos returned unexpected type: <class 'dict'>`, which
     is what stopped a whole-build recording from replaying. Its `update` holds graph state, and that
     routinely contains messages, so the round trip has to recurse."""
+    pytest.importorskip("langgraph")
     from langchain_core.messages import ToolMessage
     from langgraph.types import Command
 

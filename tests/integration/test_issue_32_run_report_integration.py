@@ -34,6 +34,7 @@ APPS = [
 ]
 
 
+@pytest.mark.local_server
 def test_every_providers_usage_is_counted(llmtivo, recording):
     if recording:
         requires("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY")
