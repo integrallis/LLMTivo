@@ -134,6 +134,12 @@ class LLMTivo:
 
         return patched_http(self.recorder, hosts=hosts)
 
+    def bedrock(self) -> AbstractContextManager[Recorder]:
+        """Intercept AWS Bedrock calls made with boto3."""
+        from llmtivo.bedrock import patched_bedrock
+
+        return patched_bedrock(self.recorder)
+
     def call(self, request: dict[str, Any], perform: Any, *, codec: Codec = AUTO) -> Any:
         """Route one call by hand, when patching is not the right tool."""
         return self.recorder.call(request, perform, codec=codec)
