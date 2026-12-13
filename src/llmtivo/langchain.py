@@ -206,15 +206,21 @@ def reranker_request(
 
 
 class _LocalSeam(Seam):
-    """Leaves alone the retrievers and rerankers the caller says are cheap and deterministic."""
+    """Leaves alone the retrievers and rerankers the caller says are cheap and deterministic.
 
-    def __init__(self, local: Iterable[type | str]) -> None:
+    And all of them, for a tape made before they were recorded. It holds the calls made underneath,
+    which still have to find their recordings."""
+
+    def __init__(self, local: Iterable[type | str], recorder: Recorder) -> None:
         local = list(local)
+        self._recorder = recorder
         self._names = {item for item in local if isinstance(item, str)}
         self._classes = tuple(item for item in local if isinstance(item, type))
 
     def ignores(self, instance: Any) -> bool:
         """Whether this one was named, by its class or a base of it."""
+        if self._recorder.predates_retrievers:
+            return True
         named = {cls.__name__ for cls in type(instance).__mro__}
         return isinstance(instance, self._classes) or not self._names.isdisjoint(named)
 
@@ -393,7 +399,7 @@ def patched_langchain(
 
     # A local index is cheap and gives the same answer every time, so it can stay out of this
     # altogether. The embeddings it asks for are still recorded, in their own right.
-    local = _LocalSeam(local_retrievers)
+    local = _LocalSeam(local_retrievers, recorder)
     targets = [*chat_targets(BaseChatModel), *_other_targets(local)]
     with (
         _patched_implementations(recorder, local),

@@ -97,7 +97,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ['3.11', '3.12', '3.13']
+        python-version: ['3.11', '3.12', '3.13', '3.14']
 
     steps:
       - uses: actions/checkout@v4
@@ -141,7 +141,10 @@ jobs:
           print("llmtivo version:", llmtivo.__version__)
           PY
 
-      # LLMTivo ships NO console script, so there is no CLI to smoke. Its real packaging risk is the
+      - name: Verify the command installs and runs
+        run: llmtivo --help
+
+      # The real packaging risk is the
       # pytest11 ENTRY POINT: if that is wrong the plugin silently fails to load, the `llmtivo`
       # fixture goes missing, and every suite depending on it errors — from a wheel that imported
       # perfectly. This is the check worth having.
@@ -158,10 +161,12 @@ jobs:
           python -m pytest test_plugin_loads.py -q -p no:cacheprovider
           echo "✅ pytest11 entry point registers and the fixture resolves"
 
-      - name: Verify both integration seams import
+      - name: Verify the integration seams import
         run: |
           python -c "from llmtivo.litellm import patched_litellm; print('✅ litellm seam')"
           python -c "from llmtivo.langchain import patched_langchain; print('✅ langchain seam')"
+          python -c "from llmtivo.http import patched_http; print('✅ http seam')"
+          python -c "from llmtivo.bedrock import patched_bedrock; print('✅ bedrock seam')"
 
       - name: Install test dependencies
         run: uv sync --group dev --group integration

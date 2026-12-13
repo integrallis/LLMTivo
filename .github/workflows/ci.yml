@@ -16,7 +16,7 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
         # the project declares requires-python = ">=3.11"; 3.10 was inherited from another
         # project's config and could never have resolved
-        python-version: ['3.11', '3.12', '3.13']
+        python-version: ['3.11', '3.12', '3.13', '3.14']
 
     steps:
     - name: Checkout code
@@ -49,8 +49,9 @@ jobs:
     # Every line executed at import time is then invisible (it measured 59% against a real 93%).
     # Running coverage as the OUTER process starts tracing first and measures the truth.
     # The integration tests run HERE, in replay, with no keys and no network: they are committed
-    # tapes of real OpenAI / Anthropic / Gemini / DeepSeek / Tavily / MCP traffic. Excluding them
-    # from CI is how a suite stops noticing that a provider changed a response shape.
+    # tapes of real OpenAI / Anthropic / Gemini / DeepSeek / Tavily / MCP traffic. They check this
+    # library against what providers really sent. That providers still send it is checked weekly,
+    # by `dependencies.yml`: a replay cannot tell.
     - name: Run the suite under coverage
       shell: bash
       env:
@@ -85,6 +86,22 @@ jobs:
         path: |
           coverage.xml
           htmlcov/
+
+  # The oldest versions `pyproject.toml` says are supported, on the oldest Python. The integration
+  # tests need provider SDKs that never supported versions this old.
+  lowest:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: astral-sh/setup-uv@v3
+    - name: Install the lowest supported dependencies
+      run: |
+        uv venv --python 3.11
+        uv pip install --resolution lowest-direct ".[all]"
+        uv pip install pytest-timeout pytest-xdist hypothesis httpx2 boto3
+        uv pip list
+    - name: Run the unit tests
+      run: .venv/bin/python -m pytest tests --ignore=tests/integration -q -p no:cacheprovider
 
   security:
     runs-on: ubuntu-latest

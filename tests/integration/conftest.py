@@ -1,11 +1,12 @@
 """Integration tests against REAL providers, shipped as replayable tapes.
 
-These are the tests that prove LLMTivo works on the thing it exists for. Everything in
-`tests/` runs against fakes: fast, deterministic, and unable to notice that a provider changed a
-response shape, that `ChatDeepSeek` puts reasoning content somewhere unexpected, or that a
-tool-calling round trip loses `tool_calls` on the way back. These call the real APIs once, commit
-the tape, and replay for free forever after — which is also the clearest possible demonstration of
-what the library is for.
+These are the tests that prove LLMTivo works on the thing it exists for. They call the real APIs once,
+commit the tape, and replay for free forever after — which is also the clearest possible
+demonstration of what the library is for.
+
+A replay proves that this library handles what a provider really sent. It cannot notice that the
+provider has since changed: it plays back the old answer. `.github/workflows/dependencies.yml`
+records them again every week for that.
 
     pytest tests/integration                     # replay: free, offline, no keys needed
     pytest tests/integration --llmtivo=record    # re-record. costs money, needs keys.

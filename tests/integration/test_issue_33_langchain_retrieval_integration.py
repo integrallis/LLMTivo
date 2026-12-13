@@ -3,20 +3,23 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from pathlib import Path
+from typing import Any
 
 import litellm
+import pytest
 from langchain_core.documents import BaseDocumentCompressor, Document
 from langchain_core.vectorstores import InMemoryVectorStore
 from langchain_ollama import OllamaLLM
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 
+from llmtivo import FileStore, Mode, Recorder
+from llmtivo.guard import blocked_network
 from llmtivo.langchain import patched_langchain
 
 from .conftest import OLLAMA, OLLAMA_MODEL, RERANKER, requires, twice
 
-if TYPE_CHECKING:
-    from llmtivo import Recorder
+LEGACY = Path(__file__).parent / "legacy"
 
 FACTS = [
     "Cats are obligate carnivores, so they eat meat and fish.",
@@ -66,6 +69,7 @@ def rag(recorder: Recorder, **options: Any) -> tuple[list[Document], Sequence[Do
     return found, best, str(answer.content)
 
 
+@pytest.mark.local_server
 def test_a_rag_chain_replays_with_its_documents_intact(llmtivo, recording):
     if recording:
         requires("OPENAI_API_KEY")
@@ -83,6 +87,7 @@ def test_a_rag_chain_replays_with_its_documents_intact(llmtivo, recording):
     assert asked == ["embedding", "retriever", "reranker", "model"]
 
 
+@pytest.mark.local_server
 def test_a_local_retriever_runs_and_its_embeddings_are_taped(llmtivo, recording):
     if recording:
         requires("OPENAI_API_KEY")
@@ -95,6 +100,7 @@ def test_a_local_retriever_runs_and_its_embeddings_are_taped(llmtivo, recording)
     assert asked == ["embedding", "embedding", "reranker", "model"]
 
 
+@pytest.mark.local_server
 def test_a_text_completion_model_replays(llmtivo):
     def app(recorder: Recorder) -> tuple[str, list[str], list[str]]:
         with patched_langchain(recorder):
@@ -106,3 +112,19 @@ def test_a_text_completion_model_replays(llmtivo):
     assert live[0]
     assert len(live[1]) > 1
     assert replayed == live
+
+
+def test_a_tape_from_before_retrievers_were_recorded_still_replays():
+    """Recorded from OpenAI by llmtivo 0.1.7 itself, which saw only the embedding a retriever asks
+    for. Never re-record it."""
+    recorder = Recorder(FileStore(LEGACY), "retriever-0.1.7", mode=Mode.REPLAY)
+    with patched_langchain(recorder), blocked_network():
+        index = InMemoryVectorStore(OpenAIEmbeddings(model="text-embedding-3-small"))
+        index.add_texts(["Cats eat meat and fish.", "Cows eat grass."])
+        [found] = index.as_retriever(search_kwargs={"k": 1}).invoke("What do cats eat?")
+        answer = ChatOpenAI(model="gpt-4o-mini").invoke(
+            f"Answer in three words, from this: {found.page_content}"
+        )
+    assert found.page_content == "Cats eat meat and fish."
+    assert answer.content
+    assert recorder.unplayed == 0

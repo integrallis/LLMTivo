@@ -4,7 +4,7 @@
 
 ### Prerequisites
 
-- Python 3.12 or higher
+- Python 3.11 or higher
 - uv
 - Git
 
@@ -14,8 +14,8 @@
 
    ```bash
    # Fork via GitHub UI, then:
-   git clone https://github.com/integrallis/llmtivo-python.git
-   cd llmtivo
+   git clone https://github.com/integrallis/LLMTivo.git
+   cd LLMTivo
    ```
 
 2. **Create a Virtual Environment**
@@ -26,7 +26,7 @@
    source .venv/bin/activate  # On Windows: .venv\Scripts\activate
 
    # Install dependencies
-   uv pip install -e ".[dev]"
+   uv sync --group dev --group integration
    ```
 
 3. **Set Up Pre-commit Hooks**
@@ -69,9 +69,8 @@ uv run ruff check src/
 # Format code
 uv run ruff format src/
 
-# IMPORTANT: Check LLMTivo score (must maintain or improve)
-uv run llmtivo analyze src/llmtivo --skip-llm
-# Current score: 0.753 - Your changes should maintain or improve this
+# Check the MFCQI score. CI fails below 0.75, and it should not go down
+uv run mfcqi-py analyze src/llmtivo --skip-llm
 ```
 
 ## Coding Standards
@@ -169,7 +168,7 @@ Brief description of changes
 - [ ] Code follows style guidelines
 - [ ] Self-review completed
 - [ ] Documentation updated
-- [ ] LLMTivo score maintained or improved (≥0.753)
+- [ ] MFCQI score maintained or improved (CI requires 0.75)
 ```
 
 ## Reporting Issues

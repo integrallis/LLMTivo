@@ -162,7 +162,13 @@ def plain(value: Any) -> Any:
     return value
 
 
-@pytest.mark.parametrize("app", KEYS, ids=lambda app: app.__name__)
+@pytest.mark.parametrize(
+    "app",
+    [
+        pytest.param(app, marks=() if key else pytest.mark.local_server, id=app.__name__)
+        for app, key in KEYS.items()
+    ],
+)
 def test_a_native_sdk_replays(llmtivo, recording, app):
     if recording and KEYS[app]:
         requires(KEYS[app])

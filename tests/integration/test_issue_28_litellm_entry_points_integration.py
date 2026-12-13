@@ -51,7 +51,13 @@ CALLS = {
 }
 
 
-@pytest.mark.parametrize("name", CALLS)
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param(name, marks=() if "responses" in name else pytest.mark.local_server)
+        for name in CALLS
+    ],
+)
 def test_an_entry_point_imported_by_name_replays_as_it_was(llmtivo, recording, name):
     if recording and "responses" in name:
         requires("OPENAI_API_KEY")
@@ -71,6 +77,7 @@ def test_an_entry_point_imported_by_name_replays_as_it_was(llmtivo, recording, n
     assert [e.model_dump() for e in replayed] == [e.model_dump() for e in live]
 
 
+@pytest.mark.local_server
 def test_what_came_back_is_usable(llmtivo, recording):
     if recording:
         requires("OPENAI_API_KEY")
