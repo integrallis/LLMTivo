@@ -223,7 +223,7 @@ install-local:
 # Documentation
 docs-serve:
 	@echo "$(BLUE)📚 Starting documentation server...$(NC)"
-	@echo "$(YELLOW)Documentation would be served here (not implemented yet)$(NC)"
+	python3 -m http.server 8000 --bind 127.0.0.1 --directory docs
 
 # Database and external services (if needed)
 setup-test-db:

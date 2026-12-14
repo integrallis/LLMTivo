@@ -71,7 +71,7 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project.urls]
-"Homepage" = "https://github.com/integrallis/llmtivo"
+"Homepage" = "https://integrallis.github.io/LLMTivo/"
 "Bug Reports" = "https://github.com/integrallis/llmtivo/issues"
 "Source" = "https://github.com/integrallis/llmtivo"
 "Documentation" = "https://github.com/integrallis/llmtivo#readme"

@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LLMTivo: record LLM calls once, replay them in tests</title>
+    <meta name="description" content="A Python library that records real LLM responses once and replays them in your test suite, offline and free. Works with OpenAI, Anthropic, Gemini, LiteLLM, LangChain and more.">
+    <meta property="og:title" content="LLMTivo">
+    <meta property="og:description" content="Record LLM calls once, then replay them in your tests, offline and free.">
+    <meta property="og:type" content="website">
+    <meta property="og:url" content="https://integrallis.github.io/LLMTivo/">
+    <script>
+        (function () {
+            var t = null;
+            try { t = localStorage.getItem('llmtivo-theme'); } catch (e) { /* private browsing */ }
+            if (!t) t = window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+            document.documentElement.setAttribute('data-theme', t);
+        })();
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@500;600&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="assets/css/styles.css">
+    <link rel="icon" type="image/svg+xml" href="assets/images/llmtivo.svg">
+</head>
+<body>
+    <nav class="nav">
+        <div class="nav-container">
+            <a href="https://integrallis.com" class="nav-brand" aria-label="Integrallis">
+                <img class="ilogo" src="assets/images/integrallis-logo.png" alt="Integrallis">
+                <span class="sep">/</span>
+                <span class="product">llmtivo</span>
+            </a>
+            <div class="nav-right">
+                <div class="nav-links">
+                    <a href="#how">How it works</a>
+                    <a href="#works-with">Works with</a>
+                    <a href="#features">Features</a>
+                    <a href="#tapes">Tapes</a>
+                </div>
+                <button id="theme-toggle" class="icon-btn" aria-label="Toggle theme" title="Toggle theme">
+                    <svg class="sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
+                    <svg class="moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+                </button>
+                <a class="icon-btn" href="https://github.com/integrallis/LLMTivo" aria-label="GitHub repository" title="GitHub"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.37.5 0 5.78 0 12.292c0 5.211 3.438 9.63 8.205 11.188.6.111.82-.254.82-.567 0-.28-.01-1.022-.015-2.005-3.338.711-4.042-1.582-4.042-1.582-.546-1.361-1.335-1.725-1.335-1.725-1.087-.731.084-.716.084-.716 1.205.082 1.838 1.215 1.838 1.215 1.07 1.803 2.809 1.282 3.495.981.108-.763.417-1.282.76-1.577-2.665-.295-5.466-1.309-5.466-5.827 0-1.287.465-2.339 1.235-3.164-.135-.298-.54-1.497.105-3.121 0 0 1.005-.316 3.3 1.209.96-.262 1.98-.392 3-.397 1.02.005 2.04.135 3 .397 2.28-1.525 3.285-1.209 3.285-1.209.645 1.624.24 2.823.12 3.121.765.825 1.23 1.877 1.23 3.164 0 4.53-2.805 5.527-5.475 5.817.42.354.81 1.077.81 2.182 0 1.578-.015 2.846-.015 3.229 0 .309.21.678.825.561C20.565 21.917 24 17.495 24 12.292 24 5.78 18.627.5 12 .5Z"/></svg></a>
+            </div>
+        </div>
+    </nav>
+
+    <main>
+    <section class="hero" id="top">
+        <div class="hero-content">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 132 84" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round" class="hero-logo" role="img" aria-label="A cassette tape"><rect x="2" y="2" width="128" height="80" rx="9"/><rect x="14" y="13" width="104" height="44" rx="5"/><rect x="32" y="26" width="68" height="22" rx="11"/><circle cx="43" cy="37" r="6"/><circle cx="89" cy="37" r="6"/><path d="M55 33h22M55 41h22"/><path d="M30 82l6-15h60l6 15"/></svg>
+            <h1 class="hero-title">Record LLM calls once. Replay them in every test run.</h1>
+            <p class="hero-subtitle">LLMTivo saves what the model really answered to a file in your repository. From then on your Python tests run offline, give the same result every time, and cost nothing.</p>
+            <div class="install">
+                <div class="install-tabs">
+                    <button class="install-tab active" data-target="pip">pip</button>
+                    <button class="install-tab" data-target="uv">uv</button>
+                    <button class="install-tab" data-target="poetry">poetry</button>
+                </div>
+                <div class="install-cmd">
+                    <code><span class="prompt" id="install-prompt">$ </span><span id="install-text">pip install "llmtivo[pytest]"</span></code>
+                    <button class="install-copy" id="install-copy" aria-label="Copy command" title="Copy">
+                        <svg class="clip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+                        <svg class="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>
+                    </button>
+                </div>
+            </div>
+            <div class="hero-cta">
+                <a href="https://github.com/integrallis/LLMTivo#readme" class="btn btn-primary">Read the docs</a>
+                <a href="https://github.com/integrallis/LLMTivo" class="btn btn-secondary"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.37.5 0 5.78 0 12.292c0 5.211 3.438 9.63 8.205 11.188.6.111.82-.254.82-.567 0-.28-.01-1.022-.015-2.005-3.338.711-4.042-1.582-4.042-1.582-.546-1.361-1.335-1.725-1.335-1.725-1.087-.731.084-.716.084-.716 1.205.082 1.838 1.215 1.838 1.215 1.07 1.803 2.809 1.282 3.495.981.108-.763.417-1.282.76-1.577-2.665-.295-5.466-1.309-5.466-5.827 0-1.287.465-2.339 1.235-3.164-.135-.298-.54-1.497.105-3.121 0 0 1.005-.316 3.3 1.209.96-.262 1.98-.392 3-.397 1.02.005 2.04.135 3 .397 2.28-1.525 3.285-1.209 3.285-1.209.645 1.624.24 2.823.12 3.121.765.825 1.23 1.877 1.23 3.164 0 4.53-2.805 5.527-5.475 5.817.42.354.81 1.077.81 2.182 0 1.578-.015 2.846-.015 3.229 0 .309.21.678.825.561C20.565 21.917 24 17.495 24 12.292 24 5.78 18.627.5 12 .5Z"/></svg> View source</a>
+            </div>
+        </div>
+    </section>
+
+    <section class="section section-divider" id="how">
+        <div class="container">
+            <div class="section-header">
+                <h2 class="section-title">One fixture, no changes to your code</h2>
+                <p class="section-description">Wrap the code under test, record it once, and commit the tape.</p>
+            </div>
+            <div class="two">
+                <div class="panel"><h3>test_support.py</h3><pre>def test_the_summary(<b>llmtivo</b>):
+    with <b>llmtivo.http()</b>:
+        answer = summarise(ticket)
+    assert "refund" in answer</pre></div>
+                <div class="panel"><h3>Terminal</h3><pre><span class="dim"># the first time: calls the model</span>
+$ pytest --llmtivo=record-new
+0 replayed, 1 recorded
+
+<span class="dim"># from then on: no key, no network</span>
+$ pytest
+1 replayed, 0 recorded</pre></div>
+            </div>
+        </div>
+    </section>
+
+    <section class="section section-divider" id="works-with">
+        <div class="container">
+            <div class="section-header">
+                <h2 class="section-title">Works with what you already call</h2>
+                <p class="section-description">Pick the line that matches what your application imports. They can be combined, and each call is recorded once.</p>
+            </div>
+            <div class="table-wrap"><table>
+                <thead><tr><th>Your application calls</th><th>Use</th></tr></thead>
+                <tbody>
+                    <tr><td>OpenAI, Anthropic, Gemini, Ollama and other SDKs built on httpx</td><td><code>llmtivo.http()</code></td></tr>
+                    <tr><td>LangChain, LangGraph or DeepAgents</td><td><code>llmtivo.langchain()</code></td></tr>
+                    <tr><td>LiteLLM</td><td><code>llmtivo.litellm()</code></td></tr>
+                    <tr><td>Amazon Bedrock through boto3</td><td><code>llmtivo.bedrock()</code></td></tr>
+                    <tr><td>Anything else</td><td><code>llmtivo.patch(Client, "method")</code></td></tr>
+                </tbody>
+            </table></div>
+            <p class="after">Bedrock's successful responses have not been checked against AWS itself yet. <a href="https://github.com/integrallis/LLMTivo#bedrock">Details</a></p>
+        </div>
+    </section>
+
+    <section class="section section-divider" id="features">
+        <div class="container">
+            <div class="section-header">
+                <h2 class="section-title">A passing replay means something</h2>
+                <p class="section-description">A replay gives your code what the live call gave it, or it fails and says why.</p>
+            </div>
+            <div class="cards-grid">
+                <div class="card"><h3 class="card-title">Never calls out by surprise</h3><p class="card-description">While replaying, a missing recording raises and outbound connections are blocked by name. A miss that your code swallows still fails the test.</p></div>
+                <div class="card"><h3 class="card-title">Notices a changed prompt</h3><p class="card-description">Each recording is checked against what the code asks now. If that changed, the test fails and shows what is different.</p></div>
+                <div class="card"><h3 class="card-title">Returns the real types</h3><p class="card-description">SDK objects, messages, streams and errors come back as the types they were, not as text or plain dictionaries.</p></div>
+                <div class="card"><h3 class="card-title">Keeps secrets off the tape</h3><p class="card-description">Credentials in your environment are redacted before anything is written, even when split across the chunks of a stream.</p></div>
+                <div class="card"><h3 class="card-title">Records tools and retrieval</h3><p class="card-description">LangChain tool runs, embeddings, retrievers and rerankers are recorded too, so an agent or RAG test replays end to end.</p></div>
+                <div class="card"><h3 class="card-title">Stays small</h3><p class="card-description">Each message is stored once. A 400-turn agent conversation takes 1.3 MB uncompressed, and replays in 0.3 seconds.</p></div>
+            </div>
+        </div>
+    </section>
+
+    <section class="section section-divider" id="tapes">
+        <div class="container">
+            <div class="section-header">
+                <h2 class="section-title">Tapes you can read</h2>
+                <p class="section-description">The <code class="mono">llmtivo</code> command lists, shows, compares, scans, migrates and prunes them. After a short git setup, <code class="mono">git diff</code> shows them too.</p>
+            </div>
+            <div class="two">
+                <div class="panel"><h3>A recorded tool call</h3><pre>$ llmtivo show TAPE
+#1 claude-haiku-5-5
+  &gt; user: Is it raining in Oslo?
+  &lt; calls weather({"city": "Oslo"})
+
+#2 claude-haiku-5-5
+  ... 1 earlier message(s)
+  &gt; assistant: calls weather({"city": "Oslo"})
+  &gt; user: Heavy rain
+  &lt; Yes.</pre></div>
+                <div class="panel"><h3>When a prompt changes</h3><pre>FingerprintDrift: test_rag call #2:
+the prompt changed, so the recorded response
+is no longer an answer to it.
+
+  texts[0]: 'What do cats eat?'
+          → 'What do dogs eat?'
+
+<span class="dim">Re-record this test.</span></pre></div>
+            </div>
+            <p class="after">Output shortened. The <a href="https://github.com/integrallis/LLMTivo#readme">README</a> covers modes, concurrency, prompts that differ on every run, and storage.</p>
+        </div>
+    </section>
+    </main>
+
+    <footer class="footer">
+        <div class="container">
+            <div class="footer-content">
+                <div class="footer-links">
+                    <a href="https://github.com/integrallis/LLMTivo"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5C5.37.5 0 5.78 0 12.292c0 5.211 3.438 9.63 8.205 11.188.6.111.82-.254.82-.567 0-.28-.01-1.022-.015-2.005-3.338.711-4.042-1.582-4.042-1.582-.546-1.361-1.335-1.725-1.335-1.725-1.087-.731.084-.716.084-.716 1.205.082 1.838 1.215 1.838 1.215 1.07 1.803 2.809 1.282 3.495.981.108-.763.417-1.282.76-1.577-2.665-.295-5.466-1.309-5.466-5.827 0-1.287.465-2.339 1.235-3.164-.135-.298-.54-1.497.105-3.121 0 0 1.005-.316 3.3 1.209.96-.262 1.98-.392 3-.397 1.02.005 2.04.135 3 .397 2.28-1.525 3.285-1.209 3.285-1.209.645 1.624.24 2.823.12 3.121.765.825 1.23 1.877 1.23 3.164 0 4.53-2.805 5.527-5.475 5.817.42.354.81 1.077.81 2.182 0 1.578-.015 2.846-.015 3.229 0 .309.21.678.825.561C20.565 21.917 24 17.495 24 12.292 24 5.78 18.627.5 12 .5Z"/></svg> GitHub</a>
+                    <a href="https://pypi.org/project/llmtivo/">PyPI</a>
+                    <a href="https://github.com/integrallis/LLMTivo/blob/main/CHANGELOG.md">Changelog</a>
+                    <a href="https://github.com/integrallis/LLMTivo/blob/main/LICENSE">MIT License</a>
+                </div>
+                <p class="footer-by">Built by <a href="https://integrallis.com"><img class="ilogo" src="assets/images/integrallis-logo.png" alt="Integrallis"></a></p>
+                <p class="footer-copyright">© 2026 Integrallis Software, LLC</p>
+            </div>
+        </div>
+    </footer>
+
+    <script src="assets/js/scripts.js"></script>
+</body>
+</html>
