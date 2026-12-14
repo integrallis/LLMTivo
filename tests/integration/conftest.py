@@ -5,8 +5,7 @@ commit the tape, and replay for free forever after — which is also the cleares
 demonstration of what the library is for.
 
 A replay proves that this library handles what a provider really sent. It cannot notice that the
-provider has since changed: it plays back the old answer. `.github/workflows/dependencies.yml`
-records them again every week for that.
+provider has since changed: it plays back the old answer. Re-record to find out.
 
     pytest tests/integration                     # replay: free, offline, no keys needed
     pytest tests/integration --llmtivo=record    # re-record. costs money, needs keys.

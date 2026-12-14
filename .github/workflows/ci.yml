@@ -50,8 +50,8 @@ jobs:
     # Running coverage as the OUTER process starts tracing first and measures the truth.
     # The integration tests run HERE, in replay, with no keys and no network: they are committed
     # tapes of real OpenAI / Anthropic / Gemini / DeepSeek / Tavily / MCP traffic. They check this
-    # library against what providers really sent. That providers still send it is checked weekly,
-    # by `dependencies.yml`: a replay cannot tell.
+    # library against what providers really sent. Whether they still send it, a replay cannot tell:
+    # re-record for that.
     - name: Run the suite under coverage
       shell: bash
       env:
