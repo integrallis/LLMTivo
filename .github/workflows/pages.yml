@@ -35,6 +35,12 @@ jobs:
           VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml)
           sed -i -E "s|(class=\"version-pill\"[^>]*>)v[^<]*<|\1v${VERSION}<|" docs/index.html
           grep -F ">v${VERSION}</a>" docs/index.html
+      # Browsers keep the stylesheet and scripts for ten minutes, and would show a new page with old
+      # ones. A new address for each deploy prevents that.
+      - name: Give the assets a new address
+        run: |
+          sed -i -E "s#\"(assets/(css|js)/[^\"?]+)\"#\"\1?v=${GITHUB_SHA::8}\"#" docs/index.html
+          test "$(grep -cE "assets/(css|js)/[^\"]+\?v=${GITHUB_SHA::8}" docs/index.html)" = 3
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
