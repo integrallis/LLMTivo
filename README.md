@@ -15,10 +15,25 @@ LLMTivo offers a third way. It records the actual responses once, commits the ta
 it on every later run.
 
 ```python
+def test_the_summary(llmtivo):
+    with llmtivo.http():               # OpenAI, Anthropic, Gemini, ... used directly
+        assert "refund" in summarise(ticket)
+```
+
+```bash
+pip install "llmtivo[pytest]"
+pytest --llmtivo=record-new    # the first time: calls the model, writes the tape
+pytest                         # from then on: replays it, offline and free
+```
+
+Without pytest, use a `Recorder` directly, and call `finish()` when a recording ends cleanly:
+
+```python
 from llmtivo import Recorder, FileStore, Mode
 
-rec = Recorder(FileStore("tests/cassettes"), test_id, mode=Mode.REPLAY)
+rec = Recorder(FileStore("tests/cassettes"), test_id, mode=Mode.RECORD_NEW)
 response = rec.call(request, perform=lambda: real_client.invoke(request))
+rec.finish()
 ```
 
 ## Which seam
@@ -33,7 +48,11 @@ A seam is where calls are intercepted. Which one an application needs depends on
 | Bedrock through `boto3` | `llmtivo.bedrock()` |
 | anything else | `llmtivo.patch(Client, "method")` |
 
-They can be used together. A call that passes through two of them is recorded once.
+They can be used together. A call that passes through two of them is recorded once. Each has a form
+for use without pytest, such as `patched_http(recorder)`, shown in its section below.
+
+The LangChain and LiteLLM seams need those packages, which the `langchain` and `litellm` extras
+install; `llmtivo[all]` has both, and pytest. The others use the client you already have.
 
 ## Modes
 
@@ -152,7 +171,8 @@ is no compression/performance trade to make. Level 19 buys 4% more for 25x the w
 suite writing thousands of interactions would feel.
 
 msgpack was rejected: the payload is text, so binary framing saves ~5% before compression and the
-compressor erases even that, while costing the ability to read a tape with `zstdcat`.
+compressor erases even that, while costing the ability to read a tape with `zstdcat` (or, more
+comfortably, `llmtivo show`).
 
 JSON Lines rather than one document because recording **appends**. Each interaction is its own zstd
 frame, so a run that dies halfway leaves every earlier interaction intact and replayable — zstd
@@ -175,6 +195,14 @@ mid-write keeps every complete interaction, with a warning.
 
 A custom store may also implement `replace(source, target)`, which puts a finished recording in
 place in one step. Without it the lines are copied.
+
+### Compaction
+
+Appending per call buys crash-safety at a real cost: each interaction is its own zstd frame and
+compresses independently. Measured on the same corpus, a recorded tape was 21.7 KiB appended against
+12.2 KiB compacted — 44% wasted. `finish()` rewrites the tape as a single frame, atomically, and
+**only after a clean finish**, so a recording that died halfway is never rewritten as if complete.
+Durable while recording, compact at rest.
 
 ## pytest
 
@@ -278,9 +306,9 @@ points covers them all from one place and a provider it adds arrives for free. B
 are covered, plus LangChain's `ChatLiteLLM`, because an application built on LangChain never calls
 `litellm.completion` directly and patching only the latter would silently record nothing.
 
-Covered: `completion`, `embedding`, `responses`, `text_completion`, `rerank`, `moderation` and
-`anthropic_messages`, each with its async form. Images, speech and transcription are not recorded.
-A function imported by name (`from litellm import completion`) is found in the module holding it.
+Covered: `completion`, `embedding`, `responses`, `text_completion`, `rerank` and `moderation` with
+their async forms, and `anthropic_messages`, which is async only. Images, speech and transcription
+are not recorded. A function imported by name (`from litellm import completion`) is found in the module holding it.
 
 Sync and async are both handled — an awaited call records the **awaited value**, never the coroutine
 object, and `stream=True` records its chunks. Both layers are patched: `ChatLiteLLM.invoke` calls
@@ -318,6 +346,9 @@ with patched_bedrock(recorder):
 
 `boto3` has its own HTTP stack, so it has its own seam. Replaying needs no AWS credentials. Other AWS
 services are left alone. `aioboto3` is not covered.
+
+Refused calls have been recorded from AWS itself. Successful ones have so far been tested with the
+real `boto3` client against hand-built responses, not yet against AWS.
 
 ## LangChain, LangGraph and DeepAgents: also one seam
 
@@ -362,14 +393,6 @@ an unknown object into its `repr` — without translation a replayed `AIMessage`
 and the next line, `response.content` or `response.tool_calls`, raises `AttributeError`. Messages are
 dumped to plain dicts on the way in and rebuilt on the way out, `tool_calls` included, so an agentic
 loop takes the branch it recorded.
-
-## Compaction
-
-Appending per call buys crash-safety at a real cost: each interaction is its own zstd frame and
-compresses independently. Measured on the same corpus, a recorded tape was 21.7 KiB appended against
-12.2 KiB compacted — 44% wasted. `finish()` rewrites the tape as a single frame, atomically, and
-**only after a clean finish**, so a recording that died halfway is never rewritten as if complete.
-Durable while recording, compact at rest.
 
 ### Tool calls, both meanings
 
@@ -512,8 +535,8 @@ def llmtivo_redact():
 | `wire` | which HTTP requests ask a model something, and their bodies |
 | `bedrock` | the seam for Bedrock through `boto3` |
 | `litellm` | the LiteLLM integration — every provider from one patch |
-| `langchain` | the LangChain / LangGraph / DeepAgents integration — one patch on `BaseChatModel` |
-| `langchain_replay` | replays a chat call through LangChain itself, callbacks included |
+| `langchain` | the LangChain / LangGraph / DeepAgents integration: models, tools, embeddings, retrieval |
+| `langchain_replay` | replays a model call through LangChain itself, callbacks included |
 | `plugin` | the pytest integration |
 | `reporting`, `usage` | the run summary, and the tokens in it |
 | `cli`, `transcript` | the `llmtivo` command, and a tape as text |
@@ -521,14 +544,17 @@ def llmtivo_redact():
 
 ## Integration tests, recorded with LLMTivo itself
 
-`tests/integration/` calls **real** providers — OpenAI, Anthropic, Gemini, DeepSeek, Tavily and a
-live MCP server over stdio — and the tapes are committed. They replay in CI with **no keys and no
-network**.
+`tests/integration/` calls **real** providers — OpenAI, Anthropic, Gemini, DeepSeek, Tavily, Ollama,
+a Hugging Face reranker, AWS (refusals only) and a live MCP server over stdio — and the tapes are
+committed. They replay in CI with **no keys and no network**.
 
 ```bash
 pytest tests/integration                    # replay: free, offline, no keys
 pytest tests/integration --llmtivo=record   # re-record. costs money, needs keys in .env
 ```
+
+Recording everything also needs Ollama and a reranker running locally. Add `-m "not local_server"` to
+leave those tests out.
 
 A replay checks this library against what a provider really sent. It cannot notice that the provider
 has changed since, so `.github/workflows/dependencies.yml` replays the suite on the newest release of

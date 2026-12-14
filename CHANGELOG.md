@@ -26,8 +26,8 @@ All notable changes to this project are documented here. The format follows
 - `llmtivo.http()`: provider SDKs used directly (OpenAI, Anthropic, Gemini, Ollama and others built
   on `httpx` or `httpx2`), streaming included. (#26)
 - `llmtivo.bedrock()`: Bedrock through `boto3`. (#27)
-- LiteLLM's `responses`, `text_completion`, `rerank`, `moderation` and `anthropic_messages`, sync and
-  async, and functions imported by name. (#28)
+- LiteLLM's `responses`, `text_completion`, `rerank` and `moderation`, sync and async, its
+  `anthropic_messages`, and functions imported by name. (#28)
 - LangChain retrievers, rerankers and text-completion models. (#33)
 - Normalizers, for prompts that differ on every run: the `llmtivo_normalizers` fixture, with `UUIDS`,
   `ISO_DATES` and `PYTEST_TMP` ready made. (#30)

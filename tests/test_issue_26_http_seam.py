@@ -35,11 +35,16 @@ class Files(SimpleHTTPRequestHandler):
 
 
 @pytest.fixture
-def server(tmp_path):
+def running(tmp_path):
     with ThreadingHTTPServer(("127.0.0.1", 0), partial(Files, directory=tmp_path)) as serving:
         threading.Thread(target=serving.serve_forever, daemon=True).start()
-        yield f"127.0.0.1:{serving.server_port}"
+        yield serving
         serving.shutdown()
+
+
+@pytest.fixture
+def server(running):
+    return f"127.0.0.1:{running.server_port}"
 
 
 def twice(app: Any, *hosts: str, between: Any = lambda: None) -> tuple[Any, Any, Recorder]:
@@ -178,7 +183,7 @@ def test_a_body_comes_back(body):
 
 
 @pytest.mark.parametrize("library", LIBRARIES)
-def test_a_reply_replays_once_the_server_is_gone(tmp_path, server, library):
+def test_a_reply_replays_once_the_server_is_gone(tmp_path, running, server, library):
     (tmp_path / "models.json").write_text('{"data": ["a"], "b": 1, "a": 2}')
 
     def app() -> Any:
@@ -187,9 +192,11 @@ def test_a_reply_replays_once_the_server_is_gone(tmp_path, server, library):
         assert isinstance(reply, library.Response)
         return reply.status_code, reply.headers["content-type"], reply.text, str(reply.url)
 
-    live, replayed, recorder = twice(
-        app, server, between=lambda: (tmp_path / "models.json").unlink(missing_ok=True)
-    )
+    def stop() -> None:
+        running.shutdown()
+        running.server_close()
+
+    live, replayed, recorder = twice(app, server, between=stop)
     assert live[:3] == (200, "application/json", '{"data": ["a"], "b": 1, "a": 2}')
     assert json.loads(replayed[2]) == json.loads(live[2])
     assert list(json.loads(replayed[2])) == list(json.loads(live[2])), "in the same order"
