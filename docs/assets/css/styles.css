@@ -75,6 +75,7 @@ img { max-width: 100%; height: auto; }
 .nav.scrolled { background: color-mix(in srgb, var(--bg) 90%, transparent); backdrop-filter: blur(12px); border-bottom-color: var(--border); }
 .nav-container { max-width: 1120px; margin: 0 auto; padding: 0 24px; display: flex; justify-content: space-between; align-items: center; }
 .nav-brand { display: flex; align-items: center; gap: 10px; }
+.nav-brand a { display: inline-flex; align-items: center; }
 .nav-brand .ilogo { height: 24px; width: auto; }
 /* Integrallis logo is color-on-light; in dark mode flip lightness while keeping the orange hue. */
 [data-theme="dark"] .nav-brand .ilogo { filter: invert(1) hue-rotate(180deg); }
@@ -82,6 +83,8 @@ img { max-width: 100%; height: auto; }
 [data-theme="dark"] .footer-by .ilogo { filter: invert(1) hue-rotate(180deg); }
 .nav-brand .sep { color: var(--subtle); font-weight: 300; }
 .nav-brand .product { font-family: var(--font-mono); font-size: 15px; font-weight: 500; color: var(--fg); }
+.nav-brand .version-pill { font-family: var(--font-mono); font-size: 11px; font-weight: 500; line-height: 1; color: var(--muted); background: var(--card); border: 1px solid var(--border); border-radius: 100px; padding: 3px 8px; letter-spacing: 0.01em; transition: var(--transition); }
+.nav-brand .version-pill:hover { color: var(--fg); border-color: var(--border-strong); }
 .nav-right { display: flex; align-items: center; gap: 8px; }
 .nav-links { display: flex; align-items: center; gap: 26px; margin-right: 10px; }
 .nav-links a { font-size: 14px; font-weight: 500; color: var(--muted); transition: var(--transition); }
@@ -210,5 +213,5 @@ td code, .card code, .after code { font-family: var(--font-mono); font-size: 13p
 .after { max-width: 720px; margin: 28px auto 0; text-align: center; color: var(--muted); }
 .after a { color: var(--fg); border-bottom: 1px solid var(--border-strong); }
 :focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
-@media (max-width: 600px) { th, td { padding: 12px 14px; } .install-cmd code { white-space: pre-wrap; } }
+@media (max-width: 600px) { .nav-container { padding: 0 16px; } .nav-brand { gap: 7px; } .nav-brand .ilogo { height: 20px; } th, td { padding: 12px 14px; } .install-cmd code { white-space: pre-wrap; } }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }

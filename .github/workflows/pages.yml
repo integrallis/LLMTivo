@@ -1,13 +1,14 @@
 name: Deploy Docs Site
 
 # Publishes the static landing page in docs/ to GitHub Pages. No build step — it's hand-crafted
-# HTML/CSS/JS (see docs/). The install commands are version-less (pip/pipx/uv resolve the latest
-# from PyPI), so nothing needs to be injected at deploy time.
+# HTML/CSS/JS (see docs/). The install commands are version-less (pip/uv/poetry resolve the latest
+# from PyPI). The version shown beside the name is filled in here, from pyproject.toml.
 on:
   push:
     branches: [main]
     paths:
       - "docs/**"
+      - "pyproject.toml"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
 
@@ -29,6 +30,11 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+      - name: Show the current version
+        run: |
+          VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml)
+          sed -i -E "s|(class=\"version-pill\"[^>]*>)v[^<]*<|\1v${VERSION}<|" docs/index.html
+          grep -F ">v${VERSION}</a>" docs/index.html
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
