@@ -557,8 +557,8 @@ Recording everything also needs Ollama and a reranker running locally. Add `-m "
 leave those tests out.
 
 A replay checks this library against what a provider really sent. It cannot notice that the provider
-has changed since, so `.github/workflows/dependencies.yml` replays the suite on the newest release of
-every dependency each week and, where the repository has provider keys, records it again.
+has changed since; re-recording does. Every week the suite is replayed on the newest release of every
+dependency, which needs no keys either.
 
 They found two defects that every fake had hidden:
 
