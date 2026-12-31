@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `--llmtivo-compare` prints how the models of `llmtivo_model` tests compare: results, tokens, cost
+  and recorded latency. `--llmtivo-compare-json=FILE` writes the same as JSON. (#47)
 - The `llmtivo_model` fixture runs a test once for each model in the `llmtivo_models` setting, each
   with its own tape. `--llmtivo-models` runs some of them. (#46)
 - `--llmtivo-keep-failed=missing` or `=overwrite` keeps what a failed test recorded, so that it can

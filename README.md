@@ -278,6 +278,26 @@ Only recording asks a model anything: replaying checks your code against what ea
 Taking a model off the list leaves its tapes behind for `llmtivo prune`, which refuses to run with
 `--llmtivo-models`: the tapes of the models left out would look abandoned.
 
+`--llmtivo-compare` shows how they did, also from tapes alone, which costs nothing:
+
+```
+                                 openai/gpt-4o-mini      anthropic/claude-haiku-4-5-20251001
+tests/test_app.py::test_refund   FAIL                    pass
+tests/test_app.py::test_triage   pass                    pass
+passed                           1/2                     2/2
+tokens in / out                  412 / 96                431 / 120
+latency (as recorded)            1.9s                    2.4s
+served by                        gpt-4o-mini-2024-07-18  -
+```
+
+A failure is only on tape if it was [kept](#pytest), so record with `--llmtivo-keep-failed` to
+compare. A test without a tape shows as `no tape`, and one whose tape answers another question as
+`stale tape`; neither counts for or against the model, and a note says when the totals are therefore
+not over the same tests. A column adds up everything its tests called, a judge included. There is a
+cost row when `llmtivo_prices` is set, and it says `unknown` unless every model used has a price.
+Latency is the time the calls took when they were recorded, added up.
+`--llmtivo-compare-json=FILE` writes it all as JSON.
+
 For models that concern one test only, `@pytest.mark.parametrize("model", [...])` does the same. It
 also works on `llmtivo_model` itself, in place of the list.
 
