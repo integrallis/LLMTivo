@@ -251,6 +251,36 @@ catches a cassette miss as readily as a provider error. A test that means to pro
 patches named methods for the duration of a test and restores them unconditionally, so the application under test contains no LLMTivo code and
 cannot accidentally ship it. `patch_all` puts several clients on one tape in real call order.
 
+### Several models
+
+List the models once, and a test that takes `llmtivo_model` runs for each, with a tape of its own:
+
+```toml
+[tool.pytest.ini_options]
+llmtivo_models = ["openai/gpt-4o-mini", "anthropic/claude-haiku-4-5-20251001"]
+```
+
+```python
+def test_triage(llmtivo, llmtivo_model):
+    with llmtivo.litellm():
+        assert triage(ticket, model=llmtivo_model).category == "billing"
+```
+
+```bash
+pytest --llmtivo=record-new                          # after adding a model: records only that one
+pytest --llmtivo-models=openai/gpt-4o-mini           # only this one; separate several with commas
+```
+
+The name reaches your application as you wrote it. Answers differ between models, so assert what any
+good answer has in common (the category, the tool that was called, a valid schema), not its wording.
+Only recording asks a model anything: replaying checks your code against what each one said then.
+
+Taking a model off the list leaves its tapes behind for `llmtivo prune`, which refuses to run with
+`--llmtivo-models`: the tapes of the models left out would look abandoned.
+
+For models that concern one test only, `@pytest.mark.parametrize("model", [...])` does the same. It
+also works on `llmtivo_model` itself, in place of the list.
+
 ### The summary
 
 ```

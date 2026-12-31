@@ -32,6 +32,7 @@ import pytest
 from llmtivo.codec import AUTO, Codec
 from llmtivo.guard import NetworkBlocked, blocked_network
 from llmtivo.intercept import RequestBuilder, default_request, patched, patched_all
+from llmtivo.matrix import chosen, spread
 from llmtivo.modes import Mode
 from llmtivo.recorder import Recorder
 from llmtivo.reporting import Prices, Report, parse_prices
@@ -44,6 +45,7 @@ _MODE_KEY = pytest.StashKey[Mode]()
 _RECORDER_KEY = pytest.StashKey[Recorder]()
 _REPORT_KEY = pytest.StashKey[Report]()
 _PRICES_KEY = pytest.StashKey[Prices]()
+_MODELS_KEY = pytest.StashKey[list[str]]()
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -81,6 +83,11 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         help="fail a test that passes without reaching everything on its tape",
     )
     group.addoption(
+        "--llmtivo-models",
+        action="store",
+        help="comma-separated: run `llmtivo_model` tests only for these of the llmtivo_models",
+    )
+    group.addoption(
         "--llmtivo-prune",
         action="store",
         nargs="?",
@@ -89,6 +96,11 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         help="instead of running tests, list (or delete) the tapes that belong to none of them",
     )
     parser.addini("llmtivo_strict", "the default for --llmtivo-strict", type="bool", default=False)
+    parser.addini(
+        "llmtivo_models",
+        "the models that tests using the `llmtivo_model` fixture run for, one per line",
+        type="linelist",
+    )
     parser.addini(
         "llmtivo_prices",
         "dollars per million tokens, one `model = input / output` per line, to report cost",
@@ -101,6 +113,9 @@ def pytest_configure(config: pytest.Config) -> None:
     config.stash[_REPORT_KEY] = Report()
     try:
         config.stash[_PRICES_KEY] = parse_prices(config.getini("llmtivo_prices"))
+        config.stash[_MODELS_KEY] = chosen(
+            config.getini("llmtivo_models"), config.getoption("--llmtivo-models")
+        )
     except ValueError as error:
         raise pytest.UsageError(str(error)) from None
     config.addinivalue_line(
@@ -113,6 +128,11 @@ def pytest_configure(config: pytest.Config) -> None:
         from llmtivo.pruning import Pruner
 
         config.pluginmanager.register(Pruner(config), "llmtivo-pruner")
+
+
+def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
+    """One test per model, for those that use `llmtivo_model`."""
+    spread(metafunc, metafunc.config.stash[_MODELS_KEY])
 
 
 class LLMTivo:
@@ -220,6 +240,19 @@ def llmtivo_normalizers() -> Iterable[Normalizer]:
     """Override to name what differs on every run, such as today's date, so that it is not taken
     for a changed prompt. See [llmtivo.normalizers]."""
     return ()
+
+
+@pytest.fixture
+def llmtivo_model(request: pytest.FixtureRequest) -> str:
+    """The model to test with: each of the `llmtivo_models` setting in turn. See
+    [llmtivo.matrix]."""
+    if not hasattr(request, "param"):
+        pytest.fail(
+            "the llmtivo_model fixture has no models to run for: list them in the llmtivo_models "
+            "setting of your pytest configuration",
+            pytrace=False,
+        )
+    return str(request.param)
 
 
 def _succeeded(report: Any) -> bool:

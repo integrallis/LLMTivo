@@ -8,6 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- The `llmtivo_model` fixture runs a test once for each model in the `llmtivo_models` setting, each
+  with its own tape. `--llmtivo-models` runs some of them. (#46)
 - `--llmtivo-keep-failed=missing` or `=overwrite` keeps what a failed test recorded, so that it can
   be read and replayed. The tape says so, and `llmtivo ls` and `show` with it. (#45)
 - `llmtivo ls` and `show` name the release that answered when it is not the model that was asked for,
