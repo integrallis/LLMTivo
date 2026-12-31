@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import importlib
 import sys
 import types
 
@@ -12,6 +14,11 @@ from llmtivo.litellm import litellm_request, patched_litellm
 
 #: The REAL response class, captured before any test swaps `sys.modules["litellm"]` for a fake.
 REAL_MODEL_RESPONSE = pytest.importorskip("litellm.types.utils").ModelResponse
+
+# The seam imports this one, which reads names from `litellm` as it loads. So it is loaded before any
+# test puts a fake there, or this file only passes after another one that did so.
+with contextlib.suppress(ImportError):
+    importlib.import_module("langchain_litellm")
 
 
 @pytest.fixture
