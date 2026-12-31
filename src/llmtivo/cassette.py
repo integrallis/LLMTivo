@@ -26,6 +26,7 @@ import warnings
 from dataclasses import dataclass, field, fields, replace
 from typing import Any
 
+from llmtivo.served import differs, releases
 from llmtivo.shelf import Shelf
 from llmtivo.store import PARTIAL, CassetteStore
 
@@ -124,6 +125,10 @@ def _from_data(data: dict[str, Any], shelf: Shelf) -> Interaction:
     return Interaction(**{**item, "request": shelf.unpack(item["request"], data.get("shelf", {}))})
 
 
+def _read(lines: list[str], shelf: Shelf) -> list[Interaction]:
+    return [_from_data(json.loads(line), shelf) for line in lines]
+
+
 class Cassette:
     """The recorded interactions for one test.
 
@@ -161,9 +166,16 @@ class Cassette:
         """Every interaction in recorded order (cached — a cassette is immutable while replaying)."""
         if self._loaded is None:
             self._shelf = Shelf()
-            lines = self.store.read_lines(self._active)
-            self._loaded = [_from_data(json.loads(line), self._shelf) for line in lines]
+            self._loaded = _read(self.store.read_lines(self._active), self._shelf)
         return self._loaded
+
+    def superseded(self) -> list[Interaction]:
+        """What the tape held before this run wrote to it. Nothing if it has not, or if that could
+        not be read, which is no reason to fail a run that is replacing it."""
+        try:
+            return _read(self._before or [], Shelf())
+        except (ValueError, KeyError, TypeError, UnsupportedTape):
+            return []
 
     def __len__(self) -> int:
         return len(self.load())
@@ -306,5 +318,10 @@ class Cassette:
             "interactions": len(items),
             "bytes": self.store.size_bytes(self._active),
             "models": sorted({i.model for i in items if i.model}),
+            "served": {
+                model: named
+                for model, names in releases(items).items()
+                if (named := sorted(name for name in names if differs(model, name)))
+            },
             "outcome": self.outcome,
         }

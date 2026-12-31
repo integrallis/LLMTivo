@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
 from llmtivo.codec import FLOATS, TAG
+from llmtivo.served import differs, served
 
 if TYPE_CHECKING:
     from llmtivo.cassette import Interaction
@@ -134,6 +135,11 @@ def _history(request: dict[str, Any]) -> list[tuple[str, str]]:
     return said
 
 
+def _by(item: Interaction) -> str:
+    name = served(item.response) if item.model else ""
+    return f" (served by {name})" if differs(item.model, name) else ""
+
+
 def _block(mark: str, text: str) -> list[str]:
     first, *rest = text.strip("\n").split("\n")
     return [f"  {mark} {first}".rstrip(), *(f"    {line}".rstrip() for line in rest)]
@@ -150,7 +156,7 @@ def transcript(items: list[Interaction]) -> str:
         what = next(
             (f"{k} {asked[k]}" for k in ("tool", "retriever", "reranker") if k in asked), ""
         )
-        lines.append(f"#{item.ordinal} {what or item.model or 'call'}")
+        lines.append(f"#{item.ordinal} {what or item.model or 'call'}{_by(item)}")
         history = _history(item.request)
         same = 0
         while same < min(len(before), len(history)) and before[same] == history[same]:

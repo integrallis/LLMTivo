@@ -264,6 +264,18 @@ tokens on tape: 11.2k in / 944 out (claude-haiku-4-5, gpt-4o-mini)
 than it did. `--llmtivo-strict` makes that a failure, and
 `@pytest.mark.llmtivo(allow_unplayed=True)` exempts one test. Totals are right under `pytest-xdist`.
 
+`gpt-4o-mini` is an alias, and the release behind it can change while the name stays the same.
+Re-recording says so when the provider names another one than last time, whether or not the test
+still passes:
+
+```
+gpt-4o-mini was served by gpt-4o-mini-2024-07-18, now gpt-4o-mini-2025-01-31: tests/test_agent.py::test_plan
+```
+
+`llmtivo ls` and `llmtivo show` name the release too when it is not simply the model asked for. This
+is read from the recorded answers. Where a provider names no release, or a library in between only
+repeats the name it was given, LLMTivo cannot tell and says nothing.
+
 Tokens are what the providers reported when the tapes were recorded. To see what they are worth,
 say what you pay, in dollars per million tokens in and out. LLMTivo ships no prices:
 
