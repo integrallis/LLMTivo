@@ -46,6 +46,8 @@ class Pruner:
             return "some tests could not be collected"
         if self._deselected:
             return f"{self._deselected} test(s) were deselected"
+        if self._config.getoption("--llmtivo-models") is not None:
+            return "--llmtivo-models left some models out"
         for option in ("ignore", "ignore_glob", "deselect"):
             if self._config.getoption(option, None):
                 return f"--{option.replace('_', '-')} left some tests out"
