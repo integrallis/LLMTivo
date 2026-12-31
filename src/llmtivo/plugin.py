@@ -22,7 +22,6 @@ something you ask for.
 from __future__ import annotations
 
 import contextlib
-import json
 from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import AbstractContextManager
 from pathlib import Path
@@ -31,26 +30,24 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from llmtivo.codec import AUTO, Codec
-from llmtivo.comparison import Cell, Comparison, measured, outcome_of
 from llmtivo.guard import NetworkBlocked, blocked_network
 from llmtivo.intercept import RequestBuilder, default_request, patched, patched_all
-from llmtivo.matrix import chosen, model_of, rows, spread
+from llmtivo.items import allows, test_id_of
+from llmtivo.matrix import chosen, model_of, spread
 from llmtivo.modes import Mode
 from llmtivo.recorder import Recorder
 from llmtivo.reporting import Prices, Report, parse_prices
+from llmtivo.served import moved_on
 from llmtivo.store import CassetteStore, FileStore
 
 if TYPE_CHECKING:
     from llmtivo.normalizers import Normalizer
 
 _MODE_KEY = pytest.StashKey[Mode]()
-_RECORDER_KEY = pytest.StashKey[Recorder]()
+RECORDER_KEY = pytest.StashKey[Recorder]()
 _REPORT_KEY = pytest.StashKey[Report]()
 _PRICES_KEY = pytest.StashKey[Prices]()
 _MODELS_KEY = pytest.StashKey[list[str]]()
-_COMPARISON_KEY = pytest.StashKey[Comparison]()
-_ROW_KEY = pytest.StashKey[str]()
-_CELL_KEY = pytest.StashKey[Cell]()
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -128,11 +125,6 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 def pytest_configure(config: pytest.Config) -> None:
     config.stash[_MODE_KEY] = Mode(str(config.getoption("--llmtivo")).replace("-", "_"))
     config.stash[_REPORT_KEY] = Report()
-    file = config.getoption("--llmtivo-compare-json")
-    if file and Path(str(file)).is_dir():
-        raise pytest.UsageError(f"--llmtivo-compare-json: {file} is a directory")
-    if config.getoption("--llmtivo-compare") or file:
-        config.stash[_COMPARISON_KEY] = Comparison()
     try:
         config.stash[_PRICES_KEY] = parse_prices(config.getini("llmtivo_prices"))
         config.stash[_MODELS_KEY] = chosen(
@@ -150,6 +142,11 @@ def pytest_configure(config: pytest.Config) -> None:
         from llmtivo.pruning import Pruner
 
         config.pluginmanager.register(Pruner(config), "llmtivo-pruner")
+    if config.getoption("--llmtivo-compare") or config.getoption("--llmtivo-compare-json"):
+        from llmtivo.comparing import Comparer
+
+        comparer = Comparer(config, config.stash[_MODELS_KEY], config.stash[_PRICES_KEY])
+        config.pluginmanager.register(comparer, "llmtivo-comparer")
 
 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
@@ -157,12 +154,8 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     spread(metafunc, metafunc.config.stash[_MODELS_KEY])
 
 
-@pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Name the rows of a comparison, and leave out the models that were not selected."""
-    if _COMPARISON_KEY in config.stash:  # before anything is deselected, for the same names
-        for item, name in rows(items):
-            item.stash[_ROW_KEY] = name
+    """Leave out the models that were not selected."""
     if config.getoption("--llmtivo-models") is None:
         return
     # a test may name its own models, and running those would cost what was not asked for
@@ -323,11 +316,6 @@ def _guarding(recorder: Recorder, config: pytest.Config) -> AbstractContextManag
     return blocked_network(_allowed_hosts(config), on_block=on_block)
 
 
-def _allows(node: pytest.Item, what: str) -> bool:
-    marker = node.get_closest_marker("llmtivo")
-    return marker is not None and bool(marker.kwargs.get(what, False))
-
-
 def _note_unplayed(node: pytest.Item, recorder: Recorder) -> None:
     """Say that the tape is longer than the code, or fail for it when asked to."""
     if not _succeeded(getattr(node, "rep_call", None)) or not recorder.unplayed:
@@ -338,7 +326,7 @@ def _note_unplayed(node: pytest.Item, recorder: Recorder) -> None:
     )
     node.add_report_section("teardown", "llmtivo", said)
     strict = node.config.getoption("--llmtivo-strict") or node.config.getini("llmtivo_strict")
-    if strict and not _allows(node, "allow_unplayed"):
+    if strict and not allows(node, "allow_unplayed"):
         pytest.fail(said, pytrace=False)
 
 
@@ -348,12 +336,7 @@ def _fail_if_swallowed(node: pytest.Item, violations: list[Exception]) -> None:
     An application's own `except Exception` (a retry, a fallback) swallows a miss as readily as a
     provider error, and the test then passes having been answered by nothing."""
     report = getattr(node, "rep_call", None)
-    if (
-        violations
-        and not _allows(node, "allow_violations")
-        and report is not None
-        and report.passed
-    ):
+    if violations and not allows(node, "allow_violations") and report is not None and report.passed:
         pytest.fail(
             "the test passed, but these were raised during it and swallowed:\n"
             + "\n".join(f"  {type(v).__name__}: {v}" for v in violations),
@@ -368,19 +351,19 @@ def llmtivo(
     llmtivo_redact: Callable[[str], str] | None,
     llmtivo_normalizers: Iterable[Normalizer],
 ) -> Iterator[LLMTivo]:
-    """A recorder scoped to THIS test, keyed by its nodeid."""
+    """A recorder scoped to THIS test, keyed by its id."""
     node = request.node
     drifts: list[tuple[str, str, str]] = []
     recorder = Recorder(
         llmtivo_store,
-        node.nodeid,
+        test_id_of(node),
         mode=_mode_of(node),
         on_drift=lambda *a: drifts.append(a),
         redact=llmtivo_redact,
         normalizers=llmtivo_normalizers,
         staged=True,
     )
-    node.stash[_RECORDER_KEY] = recorder
+    node.stash[RECORDER_KEY] = recorder
     with _guarding(recorder, request.config):
         yield LLMTivo(recorder)
 
@@ -405,41 +388,20 @@ def _put_away(item: pytest.Item, recorder: Recorder) -> None:
         kept = item.config.stash[_REPORT_KEY].kept
         replacing = recorder.cassette.recorded_before
         if recorder.commit_failed(overwrite=keep == "overwrite"):
-            kept[item.nodeid] = "kept, replacing its tape" if replacing else "kept"
-        elif recorder.incomplete:
-            kept[item.nodeid] = "NOT kept: a call in it was never finished"
+            kept[recorder.cassette.test_id] = "kept, replacing its tape" if replacing else "kept"
+        elif recorder.stats.unwritten:
+            kept[recorder.cassette.test_id] = "NOT kept: a call in it was never finished"
     else:
         recorder.discard()
 
 
-def _account(item: pytest.Item, recorder: Recorder | None) -> None:
+def _account(item: pytest.Item, recorder: Recorder) -> None:
     """Note what a test did, once its fixtures are done and before its recording is put away."""
-    report = item.config.stash[_REPORT_KEY]
-    if recorder is not None:
-        recorder.settle()  # a stream left open is part of it
-        report.add(item.nodeid, recorder, passed=_succeeded(getattr(item, "rep_call", None)))
-        # also for a test that failed: another release may be the reason
-        report.add_moved(item.nodeid, recorder.moved())
-    if (model := model_of(item)) is not None and _ROW_KEY in item.stash:
-        # with llmtivo off there may be an old tape, which this run has nothing to do with
-        used = recorder.cassette.load() if recorder is not None and recorder.stats.total else []
-        item.stash[_CELL_KEY] = measured(model, used)
-
-
-def _compare(item: pytest.Item, recorder: Recorder | None) -> None:
-    """Fill in a compared test's cell, once its teardown has been reported too."""
-    if (cell := item.stash.get(_CELL_KEY, None)) is None:
-        return
-    reports = (getattr(item, f"rep_{when}", None) for when in ("setup", "call", "teardown"))
-    # a test that means to provoke a miss does not fail because of it
-    expected = recorder is None or _allows(item, "allow_violations")
-    cell.outcome = outcome_of(
-        [report for report in reports if report is not None],
-        [] if recorder is None or expected else recorder.violations,
-        on_tape=recorder is not None and recorder.cassette.exists(),
-    )
-    item.config.stash[_COMPARISON_KEY].add(item.stash[_ROW_KEY], str(model_of(item)), cell)
-    del item.stash[_CELL_KEY]
+    recorder.settle()  # a stream left open is part of it
+    report, cassette = item.config.stash[_REPORT_KEY], recorder.cassette
+    report.add(cassette.test_id, recorder, passed=_succeeded(getattr(item, "rep_call", None)))
+    # also for a test that failed: another release may be the reason
+    report.add_moved(cassette.test_id, moved_on(cassette))
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
@@ -449,19 +411,20 @@ def pytest_runtest_teardown(item: pytest.Item) -> Generator[None, None, None]:
     Until here nothing has touched the committed tape. A test that failed, was skipped, never
     reported at all (Ctrl-C), or could not clean up after itself leaves it exactly as it was. Only
     the first of those can be asked for, with `--llmtivo-keep-failed`."""
-    recorder = item.stash.get(_RECORDER_KEY, None)
+    recorder = item.stash.get(RECORDER_KEY, None)
+    if recorder is None:
+        yield
+        return
     try:
         yield
     except BaseException:
         try:
             _account(item, recorder)
         finally:
-            if recorder is not None:
-                recorder.discard()
+            recorder.discard()
         raise
     _account(item, recorder)
-    if recorder is not None:
-        _put_away(item, recorder)
+    _put_away(item, recorder)
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -469,10 +432,6 @@ def pytest_runtest_makereport(item: Any, call: Any) -> Generator[None, Any, None
     """Expose the call-phase result to the fixture, so a failed recording can be discarded."""
     outcome = yield
     setattr(item, f"rep_{call.when}", outcome.get_result())
-    if call.when == "teardown":
-        _compare(item, item.stash.get(_RECORDER_KEY, None))
-        if _RECORDER_KEY in item.stash:
-            del item.stash[_RECORDER_KEY]
 
 
 def pytest_sessionfinish(session: pytest.Session) -> None:
@@ -480,8 +439,6 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
     output = getattr(session.config, "workeroutput", None)
     if output is not None:
         output["llmtivo"] = session.config.stash[_REPORT_KEY].data()
-        if (comparison := session.config.stash.get(_COMPARISON_KEY, None)) is not None:
-            output["llmtivo_comparison"] = comparison.data()
 
 
 @pytest.hookimpl(optionalhook=True)
@@ -489,40 +446,14 @@ def pytest_testnodedown(node: Any, error: Any) -> None:
     """Add up the totals of a finished `pytest-xdist` worker."""
     if data := getattr(node, "workeroutput", {}).get("llmtivo"):
         node.config.stash[_REPORT_KEY].merge(data)
-    if data := getattr(node, "workeroutput", {}).get("llmtivo_comparison"):
-        node.config.stash[_COMPARISON_KEY].merge(data)
-
-
-def _report_comparison(terminalreporter: Any, config: pytest.Config) -> None:
-    """Print the comparison and write it, whichever was asked for."""
-    if (comparison := config.stash.get(_COMPARISON_KEY, None)) is None:
-        return
-    if not comparison.rows:  # nothing ran, or was only collected: no reason to lose an old file
-        terminalreporter.write_line("nothing to compare: no test that ran uses llmtivo_model")
-        return
-    listed, prices = config.stash[_MODELS_KEY], config.stash[_PRICES_KEY]
-    if config.getoption("--llmtivo-compare"):
-        terminalreporter.write_sep("-", "llmtivo: models compared")
-        for line in comparison.table(listed, prices):
-            terminalreporter.write_line(line)
-    if file := config.getoption("--llmtivo-compare-json"):
-        path = Path(str(file))
-        path.parent.mkdir(parents=True, exist_ok=True)
-        text = json.dumps(comparison.as_json(listed, prices), indent=2, ensure_ascii=False)
-        path.write_text(text + "\n", encoding="utf-8")
-        terminalreporter.write_line(f"comparison written to {path}")
 
 
 def pytest_terminal_summary(terminalreporter: Any, exitstatus: int, config: pytest.Config) -> None:
     """What the run cost, and what is wrong with its tapes — silence here is how a billing suite
     hides."""
     mode = config.stash.get(_MODE_KEY, None)
-    if mode is not None and mode is not Mode.OFF:
-        _report_run(terminalreporter, config, mode)
-    _report_comparison(terminalreporter, config)
-
-
-def _report_run(terminalreporter: Any, config: pytest.Config, mode: Mode) -> None:
+    if mode is None or mode is Mode.OFF:
+        return
     report = config.stash[_REPORT_KEY]
     terminalreporter.write_sep(
         "-", f"llmtivo: mode={mode.value} dir={config.getoption('--llmtivo-dir')}"

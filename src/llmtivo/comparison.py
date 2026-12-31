@@ -50,6 +50,26 @@ class Cell:
         """Whether this says how the model did."""
         return self.outcome in _JUDGED
 
+    def used(self, model: str, into: int, out: int) -> None:
+        """Count tokens of one model."""
+        total = self.tokens.setdefault(model, [0, 0])
+        total[0] += into
+        total[1] += out
+
+    def silent(self, model: str, answers: int = 1) -> None:
+        """Count answers of one model that do not say how many tokens they took."""
+        self.unreported[model] = self.unreported.get(model, 0) + answers
+
+    def include(self, other: Cell) -> None:
+        """Add what another test took."""
+        self.calls += other.calls
+        self.latency_ms += other.latency_ms
+        self.releases = sorted({*self.releases, *other.releases})
+        for model, (into, out) in other.tokens.items():
+            self.used(model, into, out)
+        for model, answers in other.unreported.items():
+            self.silent(model, answers)
+
     def cost(self, prices: Prices) -> float | None:
         """In dollars. None when it is not known in full: part of a cost would look like a low one."""
         free = {model for model, price in prices.items() if not any(price)}
@@ -75,11 +95,9 @@ def measured(model: str, items: Iterable[Interaction]) -> Cell:
         cell.calls += 1
         cell.latency_ms += item.latency_ms
         if any(used := tokens(item.response)):
-            total = cell.tokens.setdefault(name, [0, 0])
-            total[0] += used[0]
-            total[1] += used[1]
+            cell.used(name, *used)
         elif item.error is None:
-            cell.unreported[name] = cell.unreported.get(name, 0) + 1
+            cell.silent(name)
         release = served(item.response)
         if item.model and same_model(model, item.model) and differs(item.model, release):
             releases.add(release)
@@ -127,86 +145,95 @@ class Comparison:
         seen = {model for cells in self.rows.values() for model in cells}
         return [m for m in listed if m in seen] + sorted(seen - set(listed))
 
-    def _judged(self, model: str) -> dict[str, Cell]:
+    def judged(self, model: str) -> dict[str, Cell]:
+        """The cells of one column that say how the model did, by test."""
         cells = ((test, row.get(model)) for test, row in self.rows.items())
         return {test: cell for test, cell in cells if cell is not None and cell.judged}
 
     def total(self, model: str, prices: Prices) -> dict[str, Any]:
         """One column added up."""
-        cells = self._judged(model).values()
-        used = [cell for cell in cells if cell.calls]
-        costs = [cell.cost(prices) for cell in used]
-        known = [cost for cost in costs if cost is not None]
+        cells = self.judged(model).values()
+        whole = Cell()
+        for cell in cells:
+            whole.include(cell)
         return {
             "passed": sum(cell.outcome == PASS for cell in cells),
             "judged": len(cells),
-            "tokens_in": sum(n for cell in used for n, _ in cell.tokens.values()),
-            "tokens_out": sum(n for cell in used for _, n in cell.tokens.values()),
-            "cost": sum(known) if known and len(known) == len(costs) else None,
-            "answers_without_tokens": sum(n for cell in used for n in cell.unreported.values()),
-            "recorded_latency_ms": round(sum(cell.latency_ms for cell in cells), 1),
-            "releases": sorted({name for cell in cells for name in cell.releases}),
+            "tokens_in": sum(into for into, _ in whole.tokens.values()),
+            "tokens_out": sum(out for _, out in whole.tokens.values()),
+            "cost": whole.cost(prices),
+            "answers_without_tokens": sum(whole.unreported.values()),
+            "recorded_latency_ms": round(whole.latency_ms, 1),
+            "releases": whole.releases,
         }
 
     def uneven(self, models: Sequence[str]) -> bool:
         """Whether the totals of different models are over different tests."""
-        return len({frozenset(self._judged(model)) for model in models}) > 1
+        return len({frozenset(self.judged(model)) for model in models}) > 1
 
-    def as_json(self, listed: Sequence[str], prices: Prices) -> dict[str, Any]:
-        """Everything the table is made of."""
-        models = self.models(listed)
+
+def as_json(comparison: Comparison, listed: Sequence[str], prices: Prices) -> dict[str, Any]:
+    """Everything the table is made of."""
+    models = comparison.models(listed)
+
+    def cell_of(cell: Cell) -> dict[str, Any]:
         return {
-            "models": models,
-            "tests": {
-                test: {
-                    model: {
-                        "outcome": cell.outcome,
-                        "tokens": cell.tokens,
-                        "answers_without_tokens": cell.unreported,
-                        "cost": cell.cost(prices),
-                        "recorded_latency_ms": round(cell.latency_ms, 1),
-                        "releases": cell.releases,
-                    }
-                    for model, cell in sorted(cells.items())
-                }
-                for test, cells in sorted(self.rows.items())
-            },
-            "totals": {model: self.total(model, prices) for model in models},
-            "same_tests": not self.uneven(models),
+            "outcome": cell.outcome,
+            "tokens": cell.tokens,
+            "answers_without_tokens": cell.unreported,
+            "cost": cell.cost(prices),
+            "recorded_latency_ms": round(cell.latency_ms, 1),
+            "releases": cell.releases,
         }
 
-    def table(self, listed: Sequence[str], prices: Prices) -> list[str]:
-        """The report, as lines of text."""
-        models = self.models(listed)
-        rows = [["", *models]]
-        for test, cells in sorted(self.rows.items()):
-            rows.append([test, *(cells[m].outcome if m in cells else "-" for m in models)])
-        totals = [self.total(model, prices) for model in models]
-        rows.append(["passed", *(f"{t['passed']}/{t['judged']}" for t in totals)])
-        rows.append(["tokens in / out", *(_tokens(t) for t in totals)])
-        if prices:
-            rows.append(["cost", *(_cost(t["cost"]) for t in totals)])
-        rows.append(
-            ["latency (as recorded)", *(f"{t['recorded_latency_ms'] / 1000:.1f}s" for t in totals)]
+    return {
+        "models": models,
+        "tests": {
+            test: {model: cell_of(cell) for model, cell in sorted(cells.items())}
+            for test, cells in sorted(comparison.rows.items())
+        },
+        "totals": {model: comparison.total(model, prices) for model in models},
+        "same_tests": not comparison.uneven(models),
+    }
+
+
+def _summed(totals: list[dict[str, Any]], prices: Prices) -> list[list[str]]:
+    """The rows below the tests."""
+    rows = [
+        ["passed", *(f"{t['passed']}/{t['judged']}" for t in totals)],
+        ["tokens in / out", *(_tokens(t) for t in totals)],
+    ]
+    if prices:
+        rows.append(["cost", *(_cost(t["cost"]) for t in totals)])
+    seconds = (t["recorded_latency_ms"] / 1000 for t in totals)
+    rows.append(["latency (as recorded)", *(f"{s:.1f}s" for s in seconds)])
+    if any(t["releases"] for t in totals):
+        rows.append(["served by", *(", ".join(t["releases"]) or "-" for t in totals)])
+    return rows
+
+
+def _aligned(rows: list[list[str]]) -> list[str]:
+    widths = [max(map(len, column)) for column in zip(*rows, strict=True)]
+    return ["  ".join(map(str.ljust, row, widths)).rstrip() for row in rows]
+
+
+def table(comparison: Comparison, listed: Sequence[str], prices: Prices) -> list[str]:
+    """The report, as lines of text."""
+    models = comparison.models(listed)
+    totals = [comparison.total(model, prices) for model in models]
+    tests = [
+        [test, *(cells[m].outcome if m in cells else "-" for m in models)]
+        for test, cells in sorted(comparison.rows.items())
+    ]
+    lines = _aligned([["", *models], *tests, *_summed(totals, prices)])
+    if comparison.uneven(models):
+        lines.append(
+            "The totals are not over the same tests: not every model has a result for each."
         )
-        if any(t["releases"] for t in totals):
-            rows.append(["served by", *(", ".join(t["releases"]) or "-" for t in totals)])
-        widths = [max(len(row[n]) for row in rows) for n in range(len(rows[0]))]
-        lines = [
-            "  ".join(text.ljust(width) for text, width in zip(row, widths, strict=True)).rstrip()
-            for row in rows
-        ]
-        if self.uneven(models):
-            lines.append(
-                "The totals are not over the same tests: not every model has a result for each."
-            )
-        if silent := [
-            m for m, t in zip(models, totals, strict=True) if t["answers_without_tokens"]
-        ]:
-            lines.append(
-                f"More tokens than shown, as some answers do not say: {', '.join(silent)}."
-            )
-        return lines
+    pairs = zip(models, totals, strict=True)
+    if silent := [model for model, total in pairs if total["answers_without_tokens"]]:
+        lines.append(f"More tokens than shown, as some answers do not say: {', '.join(silent)}.")
+    return lines
 
 
 def _tokens(total: dict[str, Any]) -> str:

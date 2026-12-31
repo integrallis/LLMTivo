@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from llmtivo.cassette import names_of
+from llmtivo.items import test_id_of
 from llmtivo.store import FileStore
 
 if TYPE_CHECKING:
@@ -61,7 +62,7 @@ class Pruner:
         if why := self._narrowed(session):
             raise pytest.UsageError(f"llmtivo cannot tell which tapes are abandoned: {why}")
         store = FileStore(str(self._config.getoption("--llmtivo-dir")))
-        names = abandoned(store, (item.nodeid for item in session.items))
+        names = abandoned(store, (test_id_of(item) for item in session.items))
         for name in names:
             self._lines.append(f"{'deleted' if self._delete else 'abandoned'}: {name}")
             if self._delete:

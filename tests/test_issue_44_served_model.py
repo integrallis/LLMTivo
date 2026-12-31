@@ -7,7 +7,7 @@ import pytest
 from llmtivo import FileStore, MemoryStore, Mode, Recorder
 from llmtivo.cli import main
 from llmtivo.reporting import Report
-from llmtivo.served import differs, moved, served
+from llmtivo.served import differs, moved, moved_on, served
 
 pytest_plugins = ["pytester"]
 
@@ -156,7 +156,7 @@ def test_an_unreadable_old_tape_does_not_stop_its_replacement():
         store.append_line("t", line)
         recorder = Recorder(store, "t", mode=Mode.RECORD, staged=True)
         recorder.call({"model": "a", "messages": "q"}, lambda: {"model": "a-1", "output": ""})
-        assert recorder.moved() == []
+        assert moved_on(recorder.cassette) == []
         recorder.discard()
         store.delete("t")
 
