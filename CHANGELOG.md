@@ -6,8 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
 ### Upgrading
 
+- Tapes of 0.2.0 replay in this version, and tapes of this version in 0.2.0.
 - Tests marked `xdist_group` and recorded under `--dist=loadgroup` need their tapes recorded again.
   Those were named after the group too, so no other way of running the tests found them. `llmtivo
   prune` lists the old ones.
