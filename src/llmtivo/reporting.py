@@ -52,6 +52,8 @@ class Report:
     unplayed: dict[str, int] = field(default_factory=dict)
     #: Failed test whose recording was kept -> whether that replaced a tape.
     kept: dict[str, bool] = field(default_factory=dict)
+    #: "model was served by one release, now another" -> the tests that saw it.
+    moved: dict[str, list[str]] = field(default_factory=dict)
     #: Model -> tokens in and out.
     tokens: dict[str, list[int]] = field(default_factory=dict)
 
@@ -67,6 +69,12 @@ class Report:
             for item in recorder.cassette.load():
                 self._spend(item.model, *tokens(item.response))
 
+    def add_moved(self, test: str, changes: Iterable[tuple[str, str, str]]) -> None:
+        """Note the models that another release answered for than last time."""
+        for model, before, now in changes:
+            said = f"{model} was served by {before}, now {now}"
+            self.moved.setdefault(said, []).append(test)
+
     def _spend(self, model: str, into: int, out: int) -> None:
         if into or out:
             spent = self.tokens.setdefault(model or "unnamed", [0, 0])
@@ -81,6 +89,8 @@ class Report:
         self.drifted += theirs.drifted
         self.unplayed |= theirs.unplayed
         self.kept |= theirs.kept
+        for said, tests in theirs.moved.items():
+            self.moved.setdefault(said, []).extend(tests)
         for model, spent in theirs.tokens.items():
             self._spend(model, *spent)
 
@@ -105,6 +115,8 @@ class Report:
             f"  {test}: failed, recording kept" + (", replacing its tape" if replaced else "")
             for test, replaced in sorted(self.kept.items())
         ]
+        # by change, not by test: re-recording a whole suite would say the same thing every time
+        lines += [f"{said}: {_few(sorted(tests))}" for said, tests in sorted(self.moved.items())]
         if not self.tokens:
             return lines
         into, out = (sum(spent[side] for spent in self.tokens.values()) for side in (0, 1))

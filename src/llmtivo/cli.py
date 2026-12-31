@@ -71,7 +71,12 @@ def _ls(args: argparse.Namespace) -> int:
     for tape in _tapes(args.folder):
         summary = tape.summary()
         size = f"{summary['bytes'] / 1024:.1f}K"
-        models = ", ".join(summary["models"])
+        models = ", ".join(
+            f"{model} (served by {', '.join(names)})"
+            if (names := summary["served"].get(model))
+            else model
+            for model in summary["models"]
+        )
         if summary["outcome"] == FAILED:
             models = f"{models} (failed when recorded)".lstrip()
         rows.append((str(summary["interactions"]), size, _age(tape.load()), tape.name, models))

@@ -26,6 +26,7 @@ from llmtivo.normalizers import Normalizer  # noqa: TC001 - part of the public s
 from llmtivo.playback import Decision, LegacyTapeWarning, Playback, Stats
 from llmtivo.redact import Redactor, env_secrets
 from llmtivo.replies import Outcome, Replay, aplay, as_stream, outcome_of, play, reply
+from llmtivo.served import moved, releases
 from llmtivo.storable import Storable
 from llmtivo.store import CassetteStore  # noqa: TC001 - runtime protocol, not just a hint
 from llmtivo.taking import Take, Writer
@@ -274,6 +275,12 @@ class Recorder:
         pass quietly. Read after the run — `finish()` records the count on [Stats][llmtivo.recorder.Stats].
         """
         return self.unplayed == 0
+
+    def moved(self) -> list[tuple[str, str, str]]:
+        """(requested, before, now) for each model a different release answered for than the one on
+        the tape being re-recorded. Ask before `commit` or `discard`."""
+        before = releases(self.cassette.superseded())
+        return moved(before, releases(self.cassette.load())) if before else []
 
     def discard(self) -> None:
         """Throw away what THIS recorder recorded — for a run that failed partway.

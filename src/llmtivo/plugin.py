@@ -357,6 +357,8 @@ def pytest_runtest_teardown(item: pytest.Item) -> Generator[None, None, None]:
             recorder.discard()
         raise
     if recorder is not None:
+        # also for a test that failed: another release may be the reason
+        item.config.stash[_REPORT_KEY].add_moved(item.nodeid, recorder.moved())
         _put_away(item, recorder)
         del item.stash[_RECORDER_KEY]
 
