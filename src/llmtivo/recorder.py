@@ -17,7 +17,7 @@ import inspect
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
 from typing import Any
 
-from llmtivo.cassette import Cassette, Interaction
+from llmtivo.cassette import FAILED, Cassette, Interaction
 from llmtivo.codec import AUTO, IDENTITY, Codec
 from llmtivo.keys import Fingerprinter
 from llmtivo.modes import Mode, resolve
@@ -294,4 +294,18 @@ class Recorder:
     def commit(self) -> None:
         """Finish, and put a staged recording in place. For the owner of the whole test."""
         self.finish()
+        self.cassette.mark("")  # part of the tape may come from a run that failed
         self.cassette.commit()
+
+    def commit_failed(self, *, overwrite: bool) -> bool:
+        """Keep a staged recording although its test failed, marked as such. Says whether it did.
+
+        Discards it instead when nothing was recorded, since an empty recording would delete the
+        tape, and when there is a tape already, unless told to `overwrite` it."""
+        self.finish()  # first: it records streams the test left open
+        if not self.stats.recorded or (self.cassette.recorded_before and not overwrite):
+            self.discard()
+            return False
+        self.cassette.mark(FAILED)
+        self.cassette.commit()
+        return True

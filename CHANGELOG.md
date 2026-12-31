@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `--llmtivo-keep-failed=missing` or `=overwrite` keeps what a failed test recorded, so that it can
+  be read and replayed. The tape says so, and `llmtivo ls` and `show` with it. (#45)
+
 ## [0.2.0] - 2026-12-13
 
 ### Upgrading

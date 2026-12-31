@@ -68,6 +68,13 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         help="where cassettes live (default: tests/cassettes)",
     )
     group.addoption(
+        "--llmtivo-keep-failed",
+        action="store",
+        choices=["missing", "overwrite"],
+        help="keep what a FAILED test recorded: only if it has no tape (missing), or in place of "
+        "the one it has (overwrite). Default: discard it",
+    )
+    group.addoption(
         "--llmtivo-strict",
         action="store_true",
         default=False,
@@ -318,12 +325,27 @@ def llmtivo(
     _note_unplayed(node, recorder)
 
 
+def _put_away(item: pytest.Item, recorder: Recorder) -> None:
+    """Commit or discard the recording of a test that was torn down cleanly."""
+    report = getattr(item, "rep_call", None)
+    keep = item.config.getoption("--llmtivo-keep-failed")
+    if _succeeded(report):
+        recorder.commit()
+    elif keep and report is not None and report.failed:
+        replacing = recorder.cassette.recorded_before
+        if recorder.commit_failed(overwrite=keep == "overwrite"):
+            item.config.stash[_REPORT_KEY].kept[item.nodeid] = replacing
+    else:
+        recorder.discard()
+
+
 @pytest.hookimpl(wrapper=True, tryfirst=True)
 def pytest_runtest_teardown(item: pytest.Item) -> Generator[None, None, None]:
     """Put the recording in place, once EVERY fixture has been torn down.
 
     Until here nothing has touched the committed tape. A test that failed, was skipped, never
-    reported at all (Ctrl-C), or could not clean up after itself leaves it exactly as it was."""
+    reported at all (Ctrl-C), or could not clean up after itself leaves it exactly as it was. Only
+    the first of those can be asked for, with `--llmtivo-keep-failed`."""
     recorder = item.stash.get(_RECORDER_KEY, None)
     if recorder is not None:
         passed = _succeeded(getattr(item, "rep_call", None))
@@ -335,10 +357,7 @@ def pytest_runtest_teardown(item: pytest.Item) -> Generator[None, None, None]:
             recorder.discard()
         raise
     if recorder is not None:
-        if _succeeded(getattr(item, "rep_call", None)):
-            recorder.commit()
-        else:
-            recorder.discard()
+        _put_away(item, recorder)
         del item.stash[_RECORDER_KEY]
 
 
