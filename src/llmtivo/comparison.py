@@ -10,19 +10,16 @@ as passed nor as failed, and nothing on them is added up.
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from llmtivo.matrix import FIXTURE
 from llmtivo.modes import CassetteMiss, FingerprintDrift
-from llmtivo.served import differs, served
+from llmtivo.served import differs, same_model, served
 from llmtivo.usage import tokens
 
 if TYPE_CHECKING:
     from llmtivo.cassette import Interaction
-    from llmtivo.recorder import Recorder
     from llmtivo.reporting import Prices
 
 PASS, FAIL, ERROR = "pass", "FAIL", "error"
@@ -38,8 +35,12 @@ class Cell:
     """One test, for one model. Plain data, because `pytest-xdist` sends it between processes."""
 
     outcome: str = ""
+    #: Answers and errors received from models.
+    calls: int = 0
     #: Every model called -> tokens in and out.
     tokens: dict[str, list[int]] = field(default_factory=dict)
+    #: Every model called -> answers that do not say how many tokens they took.
+    unreported: dict[str, int] = field(default_factory=dict)
     latency_ms: float = 0.0
     #: The releases that answered for the model compared, where that says more than its name.
     releases: list[str] = field(default_factory=list)
@@ -50,8 +51,11 @@ class Cell:
         return self.outcome in _JUDGED
 
     def cost(self, prices: Prices) -> float | None:
-        """In dollars. None when a model that was used has no price."""
-        if not self.tokens or not self.tokens.keys() <= prices.keys():
+        """In dollars. None when it is not known in full: part of a cost would look like a low one."""
+        free = {model for model, price in prices.items() if not any(price)}
+        if not self.calls or not self.tokens.keys() <= prices.keys():
+            return None
+        if not self.unreported.keys() <= free:
             return None
         return sum(
             count * price / 1e6
@@ -65,49 +69,36 @@ def measured(model: str, items: Iterable[Interaction]) -> Cell:
     cell = Cell()
     releases = set()
     for item in items:
-        if not item.model:
-            continue  # a tool, whose time is not the model's
+        if "tool" in item.request or "retriever" in item.request:
+            continue  # whose time is not a model's
+        name = item.model or "unnamed"  # as the run's own summary has it
+        cell.calls += 1
         cell.latency_ms += item.latency_ms
         if any(used := tokens(item.response)):
-            total = cell.tokens.setdefault(item.model, [0, 0])
+            total = cell.tokens.setdefault(name, [0, 0])
             total[0] += used[0]
             total[1] += used[1]
-        name = served(item.response)
-        # an application may drop the provider's prefix before it calls
-        if f"/{model}".endswith(f"/{item.model}") and differs(model, name):
-            releases.add(name)
+        elif item.error is None:
+            cell.unreported[name] = cell.unreported.get(name, 0) + 1
+        release = served(item.response)
+        if item.model and same_model(model, item.model) and differs(item.model, release):
+            releases.add(release)
     cell.releases = sorted(releases)
     return cell
 
 
-def outcome_of(reports: Sequence[Any], recorder: Recorder | None) -> str:
-    """How a test ended, from its reports in order: setup, call if it got that far, teardown."""
-    refused = (
-        [v for v in recorder.violations if isinstance(v, (CassetteMiss, FingerprintDrift))]
-        if recorder
-        else []
-    )
+def outcome_of(reports: Sequence[Any], refused: Sequence[Exception], *, on_tape: bool) -> str:
+    """How a test ended, from its reports in order: setup, call if it got that far, teardown.
+
+    `refused` is what replaying could not answer, `on_tape` whether there was a tape at all."""
     bad = next((r for r in reports if not r.passed), None)
     if bad is None:
         return PASS
-    if refused and recorder is not None:
-        return STALE if recorder.cassette.exists() else MISSING
+    if any(isinstance(error, (CassetteMiss, FingerprintDrift)) for error in refused):
+        return STALE if on_tape else MISSING
     if bad.skipped:
         return XFAIL if hasattr(bad, "wasxfail") else SKIP
     return FAIL if bad.when == "call" else ERROR
-
-
-def row_of(item: Any) -> tuple[str, str] | None:
-    """(test id without the model, model) for a test that runs per model."""
-    spec = getattr(item, "callspec", None)
-    if spec is None or FIXTURE not in spec.params:
-        return None
-    model = str(spec.params[FIXTURE])
-    base = item.nodeid.removesuffix(f"[{spec.id}]")
-    name = re.escape(model.encode("unicode_escape").decode("ascii"))
-    # the plugin puts it first; a test that names its own models may not
-    rest = re.sub(rf"^{name}(-|$)|-{name}(?=-|$)", "", spec.id, count=1)
-    return (f"{base}[{rest}]" if rest else base), model
 
 
 class Comparison:
@@ -143,7 +134,7 @@ class Comparison:
     def total(self, model: str, prices: Prices) -> dict[str, Any]:
         """One column added up."""
         cells = self._judged(model).values()
-        used = [cell for cell in cells if cell.tokens]
+        used = [cell for cell in cells if cell.calls]
         costs = [cell.cost(prices) for cell in used]
         known = [cost for cost in costs if cost is not None]
         return {
@@ -151,8 +142,8 @@ class Comparison:
             "judged": len(cells),
             "tokens_in": sum(n for cell in used for n, _ in cell.tokens.values()),
             "tokens_out": sum(n for cell in used for _, n in cell.tokens.values()),
-            # part of a cost would look like a low one
             "cost": sum(known) if known and len(known) == len(costs) else None,
+            "answers_without_tokens": sum(n for cell in used for n in cell.unreported.values()),
             "recorded_latency_ms": round(sum(cell.latency_ms for cell in cells), 1),
             "releases": sorted({name for cell in cells for name in cell.releases}),
         }
@@ -171,6 +162,7 @@ class Comparison:
                     model: {
                         "outcome": cell.outcome,
                         "tokens": cell.tokens,
+                        "answers_without_tokens": cell.unreported,
                         "cost": cell.cost(prices),
                         "recorded_latency_ms": round(cell.latency_ms, 1),
                         "releases": cell.releases,
@@ -185,8 +177,7 @@ class Comparison:
 
     def table(self, listed: Sequence[str], prices: Prices) -> list[str]:
         """The report, as lines of text."""
-        if not (models := self.models(listed)):
-            return [f"nothing to compare: no test that ran uses {FIXTURE}"]
+        models = self.models(listed)
         rows = [["", *models]]
         for test, cells in sorted(self.rows.items()):
             rows.append([test, *(cells[m].outcome if m in cells else "-" for m in models)])
@@ -208,6 +199,12 @@ class Comparison:
         if self.uneven(models):
             lines.append(
                 "The totals are not over the same tests: not every model has a result for each."
+            )
+        if silent := [
+            m for m, t in zip(models, totals, strict=True) if t["answers_without_tokens"]
+        ]:
+            lines.append(
+                f"More tokens than shown, as some answers do not say: {', '.join(silent)}."
             )
         return lines
 

@@ -130,6 +130,43 @@ def test_a_stream_left_open_is_enough_to_keep():
     assert Cassette(store, "t").outcome == "failed"
 
 
+ASYNC = """
+import asyncio
+import os
+
+async def answer(q):
+    if q == "b" and os.environ["HOW"] == "slow":
+        await asyncio.sleep(5)
+    return object() if q == "b" and os.environ["HOW"] == "odd" else q
+
+def test_one(llmtivo):
+    async def go():
+        for q in "abc":
+            call = llmtivo.recorder.acall({"model": "m", "messages": q}, lambda: answer(q))
+            await asyncio.wait_for(call, 0.2)
+    asyncio.run(go())
+"""
+
+
+@pytest.mark.parametrize("how", ["slow", "odd"])
+@pytest.mark.parametrize("keep", ["missing", "overwrite"])
+def test_a_recording_that_lacks_a_call_is_never_kept(pytester, monkeypatch, how, keep):
+    """Replaying it would end in a miss at that call, not the way the test failed."""
+    pytester.makepyfile(ASYNC)
+    options = ("--llmtivo=record", f"--llmtivo-keep-failed={keep}")
+    monkeypatch.setenv("HOW", how)
+    result = pytester.runpytest(*options)
+    result.stdout.fnmatch_lines(["*test_one: failed, recording NOT kept: a call in it was never*"])
+    assert _bytes(pytester) == {}
+
+    monkeypatch.setenv("HOW", "fine")
+    pytester.runpytest("--llmtivo=record").assert_outcomes(passed=1)
+    before = _bytes(pytester)
+    monkeypatch.setenv("HOW", how)
+    pytester.runpytest(*options).assert_outcomes(failed=1)
+    assert _bytes(pytester) == before
+
+
 def test_the_command_line_says_it_and_migrating_keeps_it(tmp_path, capsys):
     store = FileStore(tmp_path)
     recorder = Recorder(store, "t", mode=Mode.RECORD, staged=True)
@@ -148,6 +185,6 @@ def test_the_command_line_says_it_and_migrating_keeps_it(tmp_path, capsys):
 
 
 def test_xdist_workers_report_what_they_kept():
-    total = Report(kept={"a": False})
-    total.merge(Report(kept={"b": True}).data())
-    assert total.kept == {"a": False, "b": True}
+    total = Report(kept={"a": "kept"})
+    total.merge(Report(kept={"b": "kept"}).data())
+    assert total.kept == {"a": "kept", "b": "kept"}

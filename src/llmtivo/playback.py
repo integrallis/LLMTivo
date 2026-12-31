@@ -149,6 +149,8 @@ class Playback:
         self._storable = storable
         self._on_drift = on_drift
         self._ordinal = 0
+        #: Calls sent to the model, whether or not they ever came to be recorded.
+        self._performed = 0
         self._lock = threading.RLock()
         #: What this run has been answered with, by the order it asked.
         self._played: dict[int, Interaction] = {}
@@ -162,6 +164,12 @@ class Playback:
     def unplayed(self) -> int:
         """Recorded interactions the run has not reached."""
         return len(self._pool)
+
+    @property
+    def unwritten(self) -> int:
+        """Calls that were made and are not on the tape: cancelled, timed out, not storable, or
+        still going on."""
+        return self._performed - self.stats.recorded
 
     @property
     def _pool(self) -> Pool:
@@ -197,6 +205,7 @@ class Playback:
                         f"{self.cassette.test_id} call #{ordinal}: mode {self.mode} cannot record"
                     )
                 )
+            self._performed += 1
             return Decision(ordinal, asked, None)
 
     def _claim(self, ordinal: int, asked: Asked) -> Interaction | None:

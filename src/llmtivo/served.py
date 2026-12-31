@@ -24,6 +24,15 @@ _NAMES = ("model_name", "modelVersion", "model_version", "model")
 #: in the arguments of a tool call, is not this.
 _WRAPPERS = ("body", "sse", "line", "data", "fields", "response", "message", "response_metadata")
 
+#: What a provider's answer has beside the model. A dict or an object that merely HAS a `model`, like
+#: the `Car(make, model)` an application asked for, is what was said and not who said it.
+_ANSWERS = frozenset(
+    {"choices", "usage", "output", "object", "data", "results", "stop_reason", "done"}
+)
+
+#: Where nothing but a provider's own words can be.
+_TRUSTED = frozenset({"body", "sse", "line", "response_metadata"})
+
 #: What a dated release adds to the name of its alias.
 _DATE = re.compile(r"[-@]\d{3,}[\d-]*")
 
@@ -31,21 +40,30 @@ _DATE = re.compile(r"[-@]\d{3,}[\d-]*")
 Releases = dict[str, set[str]]
 
 
-def served(response: Any) -> str:
+def served(response: Any, *, trusted: bool = False) -> str:
     """The model a recorded answer names as its author. Empty when it names none."""
     if isinstance(response, list):  # a stream: some say it only in one event
-        return next((name for item in response if (name := served(item))), "")
+        return next((name for item in response if (name := served(item, trusted=trusted))), "")
     if not isinstance(response, dict):
         return ""
-    for key in _NAMES:
-        if isinstance(own := response.get(key), str) and own:
-            return own
-    return next((name for key in _WRAPPERS if (name := served(response.get(key)))), "")
+    if trusted or not _ANSWERS.isdisjoint(response):
+        for key in _NAMES:
+            if isinstance(own := response.get(key), str) and own:
+                return own
+    inner = ((response.get(key), trusted or key in _TRUSTED) for key in _WRAPPERS)
+    return next((name for value, sure in inner if (name := served(value, trusted=sure))), "")
+
+
+def same_model(a: str, b: str) -> bool:
+    """Whether two names differ by no more than a provider's prefix, as in `openai/gpt-4o`,
+    `openai:gpt-4o` and `gpt-4o`."""
+    a, b = (f"/{name.replace(':', '/')}" for name in (a, b))
+    return a.endswith(b) or b.endswith(a)
 
 
 def differs(requested: str, name: str) -> bool:
-    """Whether `name` says more than was asked for. A router's prefix is not a difference."""
-    return bool(name) and not f"/{requested}".endswith(f"/{name}")
+    """Whether `name` says more than was asked for."""
+    return bool(name) and not same_model(requested, name)
 
 
 def releases(items: Iterable[Interaction]) -> Releases:
