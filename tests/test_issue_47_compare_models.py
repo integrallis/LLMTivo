@@ -7,7 +7,7 @@ import json
 import pytest
 
 from llmtivo.cassette import Interaction
-from llmtivo.comparison import Cell, Comparison, measured
+from llmtivo.comparison import Cell, Comparison, measured, table
 
 pytest_plugins = ["pytester"]
 
@@ -244,7 +244,7 @@ def test_answers_without_tokens_are_pointed_out():
         cell = measured(model, [_item(model, response)])
         cell.outcome = "pass"
         compared.add("t", model, cell)
-    assert compared.table([], {})[-1] == "More tokens than shown, as some answers do not say: b."
+    assert table(compared, [], {})[-1] == "More tokens than shown, as some answers do not say: b."
 
 
 @pytest.mark.parametrize(
@@ -331,7 +331,7 @@ def test_a_test_no_model_but_one_ran_is_a_gap():
     compared = Comparison()
     compared.add("t", "a", Cell("pass"))
     compared.add("u", "b", Cell("pass"))
-    lines = compared.table(["b"], {})
+    lines = table(compared, ["b"], {})
     assert lines[0].split() == ["b", "a"]
     assert lines[1].split() == ["t", "-", "pass"]
     assert "not over the same tests" in lines[-1]

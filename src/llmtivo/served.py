@@ -15,7 +15,7 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from llmtivo.cassette import Interaction
+    from llmtivo.cassette import Cassette, Interaction
 
 #: What providers and frameworks call it.
 _NAMES = ("model_name", "modelVersion", "model_version", "model")
@@ -40,18 +40,21 @@ _DATE = re.compile(r"[-@]\d{3,}[\d-]*")
 Releases = dict[str, set[str]]
 
 
+def _own_name(answer: dict[str, Any]) -> str:
+    names = (answer.get(key) for key in _NAMES)
+    return next((name for name in names if isinstance(name, str) and name), "")
+
+
 def served(response: Any, *, trusted: bool = False) -> str:
     """The model a recorded answer names as its author. Empty when it names none."""
     if isinstance(response, list):  # a stream: some say it only in one event
-        return next((name for item in response if (name := served(item, trusted=trusted))), "")
+        return next(filter(None, (served(item, trusted=trusted) for item in response)), "")
     if not isinstance(response, dict):
         return ""
-    if trusted or not _ANSWERS.isdisjoint(response):
-        for key in _NAMES:
-            if isinstance(own := response.get(key), str) and own:
-                return own
-    inner = ((response.get(key), trusted or key in _TRUSTED) for key in _WRAPPERS)
-    return next((name for value, sure in inner if (name := served(value, trusted=sure))), "")
+    if (trusted or not _ANSWERS.isdisjoint(response)) and (name := _own_name(response)):
+        return name
+    inner = (served(response.get(k), trusted=trusted or k in _TRUSTED) for k in _WRAPPERS)
+    return next(filter(None, inner), "")
 
 
 def same_model(a: str, b: str) -> bool:
@@ -91,3 +94,9 @@ def moved(before: Releases, now: Releases) -> list[tuple[str, str, str]]:
         if new:
             changes.append((model, ", ".join(sorted(before[model])), ", ".join(new)))
     return changes
+
+
+def moved_on(cassette: Cassette) -> list[tuple[str, str, str]]:
+    """What `moved` between a tape and the recording that is about to take its place."""
+    before = releases(cassette.superseded())
+    return moved(before, releases(cassette.load())) if before else []

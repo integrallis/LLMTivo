@@ -6,6 +6,12 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Upgrading
+
+- Tests marked `xdist_group` and recorded under `--dist=loadgroup` need their tapes recorded again.
+  Those were named after the group too, so no other way of running the tests found them. `llmtivo
+  prune` lists the old ones.
+
 ### Added
 
 - `--llmtivo-compare` prints how the models of `llmtivo_model` tests compare: results, tokens, cost
@@ -16,6 +22,15 @@ All notable changes to this project are documented here. The format follows
   be read and replayed. The tape says so, and `llmtivo ls` and `show` with it. (#45)
 - `llmtivo ls` and `show` name the release that answered when it is not the model that was asked for,
   and re-recording says when another one answers than before. Existing tapes have this too. (#44)
+
+### Changed
+
+- The test summary also counts streams a test left open, and calls made while its fixtures are torn
+  down.
+
+### Fixed
+
+- A test has the same tape with `pytest-xdist`'s `--dist=loadgroup` as without.
 
 ## [0.2.0] - 2026-12-13
 
