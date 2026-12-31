@@ -237,7 +237,8 @@ pytest --llmtivo=record-new --llmtivo-keep-failed=missing   # only where there i
 pytest --llmtivo=record --llmtivo-keep-failed=overwrite     # also in place of an existing tape
 ```
 
-The summary lists what was kept, and `llmtivo ls` and `llmtivo show` say `failed when recorded` until
+A recording is only kept if replaying it can end the same way: not when a call in it was cancelled or
+timed out, which the summary then says. The summary also lists what was kept, and `llmtivo ls` and `llmtivo show` say `failed when recorded` until
 a passing run re-records the tape. Provider errors count: a test that failed for want of an API key
 leaves a tape of that error. `record-new` replays a kept tape like any other, so use
 `--llmtivo=record` on that test to try again. Skipped and interrupted tests are never kept, nor are
@@ -294,12 +295,14 @@ A failure is only on tape if it was [kept](#pytest), so record with `--llmtivo-k
 compare. A test without a tape shows as `no tape`, and one whose tape answers another question as
 `stale tape`; neither counts for or against the model, and a note says when the totals are therefore
 not over the same tests. A column adds up everything its tests called, a judge included. There is a
-cost row when `llmtivo_prices` is set, and it says `unknown` unless every model used has a price.
-Latency is the time the calls took when they were recorded, added up.
+cost row when `llmtivo_prices` is set. It says `unknown` unless every model used has a price and every
+answer says how many tokens it took; price a local model at `0 / 0`. Latency is the time the calls
+took when they were recorded, added up, and for a stream includes the time it took to read.
 `--llmtivo-compare-json=FILE` writes it all as JSON.
 
 For models that concern one test only, `@pytest.mark.parametrize("model", [...])` does the same. It
-also works on `llmtivo_model` itself, in place of the list.
+also works on `llmtivo_model` itself, in place of the list; `--llmtivo-models` then leaves out any that it
+does not name.
 
 ### The summary
 
@@ -324,7 +327,8 @@ gpt-4o-mini was served by gpt-4o-mini-2024-07-18, now gpt-4o-mini-2025-01-31: te
 
 `llmtivo ls` and `llmtivo show` name the release too when it is not simply the model asked for. This
 is read from the recorded answers. Where a provider names no release, or a library in between only
-repeats the name it was given, LLMTivo cannot tell and says nothing.
+repeats the name it was given (LangChain's text-completion models do), LLMTivo cannot tell and says
+nothing.
 
 Tokens are what the providers reported when the tapes were recorded. To see what they are worth,
 say what you pay, in dollars per million tokens in and out. LLMTivo ships no prices:

@@ -31,10 +31,10 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from llmtivo.codec import AUTO, Codec
-from llmtivo.comparison import Cell, Comparison, measured, outcome_of, row_of
+from llmtivo.comparison import Cell, Comparison, measured, outcome_of
 from llmtivo.guard import NetworkBlocked, blocked_network
 from llmtivo.intercept import RequestBuilder, default_request, patched, patched_all
-from llmtivo.matrix import chosen, spread
+from llmtivo.matrix import chosen, model_of, rows, spread
 from llmtivo.modes import Mode
 from llmtivo.recorder import Recorder
 from llmtivo.reporting import Prices, Report, parse_prices
@@ -49,7 +49,8 @@ _REPORT_KEY = pytest.StashKey[Report]()
 _PRICES_KEY = pytest.StashKey[Prices]()
 _MODELS_KEY = pytest.StashKey[list[str]]()
 _COMPARISON_KEY = pytest.StashKey[Comparison]()
-_CELL_KEY = pytest.StashKey[tuple[Cell, Recorder | None]]()
+_ROW_KEY = pytest.StashKey[str]()
+_CELL_KEY = pytest.StashKey[Cell]()
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -127,7 +128,10 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 def pytest_configure(config: pytest.Config) -> None:
     config.stash[_MODE_KEY] = Mode(str(config.getoption("--llmtivo")).replace("-", "_"))
     config.stash[_REPORT_KEY] = Report()
-    if config.getoption("--llmtivo-compare") or config.getoption("--llmtivo-compare-json"):
+    file = config.getoption("--llmtivo-compare-json")
+    if file and Path(str(file)).is_dir():
+        raise pytest.UsageError(f"--llmtivo-compare-json: {file} is a directory")
+    if config.getoption("--llmtivo-compare") or file:
         config.stash[_COMPARISON_KEY] = Comparison()
     try:
         config.stash[_PRICES_KEY] = parse_prices(config.getini("llmtivo_prices"))
@@ -151,6 +155,21 @@ def pytest_configure(config: pytest.Config) -> None:
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     """One test per model, for those that use `llmtivo_model`."""
     spread(metafunc, metafunc.config.stash[_MODELS_KEY])
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Name the rows of a comparison, and leave out the models that were not selected."""
+    if _COMPARISON_KEY in config.stash:  # before anything is deselected, for the same names
+        for item, name in rows(items):
+            item.stash[_ROW_KEY] = name
+    if config.getoption("--llmtivo-models") is None:
+        return
+    # a test may name its own models, and running those would cost what was not asked for
+    allowed = (None, *config.stash[_MODELS_KEY])
+    if others := [item for item in items if model_of(item) not in allowed]:
+        config.hook.pytest_deselected(items=others)
+        items[:] = [item for item in items if model_of(item) in allowed]
 
 
 class LLMTivo:
@@ -383,30 +402,43 @@ def _put_away(item: pytest.Item, recorder: Recorder) -> None:
     if _succeeded(report):
         recorder.commit()
     elif keep and report is not None and report.failed:
+        kept = item.config.stash[_REPORT_KEY].kept
         replacing = recorder.cassette.recorded_before
         if recorder.commit_failed(overwrite=keep == "overwrite"):
-            item.config.stash[_REPORT_KEY].kept[item.nodeid] = replacing
+            kept[item.nodeid] = "kept, replacing its tape" if replacing else "kept"
+        elif recorder.incomplete:
+            kept[item.nodeid] = "NOT kept: a call in it was never finished"
     else:
         recorder.discard()
 
 
-def _measure(item: pytest.Item, recorder: Recorder | None) -> None:
-    """Read what a compared test used while its recording is still there: it may be discarded."""
-    if _COMPARISON_KEY not in item.config.stash or (row := row_of(item)) is None:
-        return
-    called = recorder is not None and recorder.stats.total
-    items = recorder.cassette.load() if recorder is not None and called else []
-    item.stash[_CELL_KEY] = measured(row[1], items), recorder
+def _account(item: pytest.Item, recorder: Recorder | None) -> None:
+    """Note what a test did, once its fixtures are done and before its recording is put away."""
+    report = item.config.stash[_REPORT_KEY]
+    if recorder is not None:
+        recorder.settle()  # a stream left open is part of it
+        report.add(item.nodeid, recorder, passed=_succeeded(getattr(item, "rep_call", None)))
+        # also for a test that failed: another release may be the reason
+        report.add_moved(item.nodeid, recorder.moved())
+    if (model := model_of(item)) is not None and _ROW_KEY in item.stash:
+        # with llmtivo off there may be an old tape, which this run has nothing to do with
+        used = recorder.cassette.load() if recorder is not None and recorder.stats.total else []
+        item.stash[_CELL_KEY] = measured(model, used)
 
 
-def _compare(item: pytest.Item) -> None:
-    """Fill in a compared test's cell, once its teardown has had its say too."""
-    if (row := row_of(item)) is None or _CELL_KEY not in item.stash:
+def _compare(item: pytest.Item, recorder: Recorder | None) -> None:
+    """Fill in a compared test's cell, once its teardown has been reported too."""
+    if (cell := item.stash.get(_CELL_KEY, None)) is None:
         return
-    cell, recorder = item.stash[_CELL_KEY]
     reports = (getattr(item, f"rep_{when}", None) for when in ("setup", "call", "teardown"))
-    cell.outcome = outcome_of([report for report in reports if report is not None], recorder)
-    item.config.stash[_COMPARISON_KEY].add(*row, cell)
+    # a test that means to provoke a miss does not fail because of it
+    expected = recorder is None or _allows(item, "allow_violations")
+    cell.outcome = outcome_of(
+        [report for report in reports if report is not None],
+        [] if recorder is None or expected else recorder.violations,
+        on_tape=recorder is not None and recorder.cassette.exists(),
+    )
+    item.config.stash[_COMPARISON_KEY].add(item.stash[_ROW_KEY], str(model_of(item)), cell)
     del item.stash[_CELL_KEY]
 
 
@@ -418,21 +450,18 @@ def pytest_runtest_teardown(item: pytest.Item) -> Generator[None, None, None]:
     reported at all (Ctrl-C), or could not clean up after itself leaves it exactly as it was. Only
     the first of those can be asked for, with `--llmtivo-keep-failed`."""
     recorder = item.stash.get(_RECORDER_KEY, None)
-    if recorder is not None:
-        passed = _succeeded(getattr(item, "rep_call", None))
-        item.config.stash[_REPORT_KEY].add(item.nodeid, recorder, passed=passed)
-    _measure(item, recorder)
     try:
         yield
     except BaseException:
-        if recorder is not None:
-            recorder.discard()
+        try:
+            _account(item, recorder)
+        finally:
+            if recorder is not None:
+                recorder.discard()
         raise
+    _account(item, recorder)
     if recorder is not None:
-        # also for a test that failed: another release may be the reason
-        item.config.stash[_REPORT_KEY].add_moved(item.nodeid, recorder.moved())
         _put_away(item, recorder)
-        del item.stash[_RECORDER_KEY]
 
 
 @pytest.hookimpl(hookwrapper=True)
@@ -441,7 +470,9 @@ def pytest_runtest_makereport(item: Any, call: Any) -> Generator[None, Any, None
     outcome = yield
     setattr(item, f"rep_{call.when}", outcome.get_result())
     if call.when == "teardown":
-        _compare(item)
+        _compare(item, item.stash.get(_RECORDER_KEY, None))
+        if _RECORDER_KEY in item.stash:
+            del item.stash[_RECORDER_KEY]
 
 
 def pytest_sessionfinish(session: pytest.Session) -> None:
@@ -465,6 +496,9 @@ def pytest_testnodedown(node: Any, error: Any) -> None:
 def _report_comparison(terminalreporter: Any, config: pytest.Config) -> None:
     """Print the comparison and write it, whichever was asked for."""
     if (comparison := config.stash.get(_COMPARISON_KEY, None)) is None:
+        return
+    if not comparison.rows:  # nothing ran, or was only collected: no reason to lose an old file
+        terminalreporter.write_line("nothing to compare: no test that ran uses llmtivo_model")
         return
     listed, prices = config.stash[_MODELS_KEY], config.stash[_PRICES_KEY]
     if config.getoption("--llmtivo-compare"):

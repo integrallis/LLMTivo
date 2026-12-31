@@ -304,13 +304,25 @@ class Recorder:
         self.cassette.mark("")  # part of the tape may come from a run that failed
         self.cassette.commit()
 
+    def settle(self) -> None:
+        """Record the streams that are still open, as far as they got."""
+        self._writer.settle_all()
+
+    @property
+    def incomplete(self) -> bool:
+        """Whether a call was made that is not on the tape. Replaying it would stop there, with a
+        miss, rather than end the way this run did."""
+        return self._playback.unwritten > 0
+
     def commit_failed(self, *, overwrite: bool) -> bool:
         """Keep a staged recording although its test failed, marked as such. Says whether it did.
 
         Discards it instead when nothing was recorded, since an empty recording would delete the
-        tape, and when there is a tape already, unless told to `overwrite` it."""
+        tape, when it is `incomplete`, and when there is a tape already, unless told to `overwrite`
+        it."""
         self.finish()  # first: it records streams the test left open
-        if not self.stats.recorded or (self.cassette.recorded_before and not overwrite):
+        nothing = not self.stats.recorded
+        if nothing or self.incomplete or (self.cassette.recorded_before and not overwrite):
             self.discard()
             return False
         self.cassette.mark(FAILED)

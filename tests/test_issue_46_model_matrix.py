@@ -135,3 +135,19 @@ def test_pruning_refuses_a_selection_and_deletes_nothing(suite):
 
 def test_a_model_listed_twice_runs_once():
     assert chosen(["a", "b", "a"], None) == ["a", "b"]
+
+
+def test_a_selection_leaves_out_the_models_a_test_names_itself(pytester):
+    """Running them would cost what was not asked for."""
+    pytester.makepyfile(
+        """
+        import pytest
+
+        @pytest.mark.parametrize("llmtivo_model", ["a", "own"])
+        def test_own(llmtivo_model): pass
+        def test_plain(): pass
+        """
+    )
+    _list(pytester, "a", "b")
+    pytester.runpytest("--llmtivo-models=a").assert_outcomes(passed=2, deselected=1)
+    pytester.runpytest("--llmtivo-models=b").assert_outcomes(passed=1, deselected=2)

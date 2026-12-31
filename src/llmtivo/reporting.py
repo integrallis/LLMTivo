@@ -50,8 +50,8 @@ class Report:
     drifted: int = 0
     #: Test -> how many recordings it did not reach.
     unplayed: dict[str, int] = field(default_factory=dict)
-    #: Failed test whose recording was kept -> whether that replaced a tape.
-    kept: dict[str, bool] = field(default_factory=dict)
+    #: Failed test whose recording was to be kept -> what became of it.
+    kept: dict[str, str] = field(default_factory=dict)
     #: "model was served by one release, now another" -> the tests that saw it.
     moved: dict[str, list[str]] = field(default_factory=dict)
     #: Model -> tokens in and out.
@@ -111,10 +111,7 @@ class Report:
     def details(self, prices: Prices) -> list[str]:
         """What there is to say beyond that."""
         lines = [f"  {test}: {count} unplayed" for test, count in sorted(self.unplayed.items())]
-        lines += [
-            f"  {test}: failed, recording kept" + (", replacing its tape" if replaced else "")
-            for test, replaced in sorted(self.kept.items())
-        ]
+        lines += [f"  {test}: failed, recording {said}" for test, said in sorted(self.kept.items())]
         # by change, not by test: re-recording a whole suite would say the same thing every time
         lines += [f"{said}: {_few(sorted(tests))}" for said, tests in sorted(self.moved.items())]
         if not self.tokens:

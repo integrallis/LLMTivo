@@ -15,17 +15,22 @@ pytest_plugins = ["pytester"]
 @pytest.mark.parametrize(
     ("response", "name"),
     [
-        ({"model": "m-1"}, "m-1"),
-        ({"__llmtivo__": "x:Y", "fields": {"model": "m-1"}}, "m-1"),
+        ({"model": "m-1", "choices": []}, "m-1"),
+        ({"__llmtivo__": "x:Y", "fields": {"model": "m-1", "usage": None}}, "m-1"),
         ({"content": "", "response_metadata": {"model_name": "m-1"}}, "m-1"),
         ({"status": 200, "body": {"modelVersion": "m-1"}}, "m-1"),
         ([{"status": 200}, {"sse": {"data": {"message": {"model": "m-1"}}}}], "m-1"),
         ([{"sse": {"data": {"response": {"model": "m-1"}}}}], "m-1"),
-        ([{"model": ""}, {"model": "m-1"}], "m-1"),  # Azure's first chunk
+        (
+            [{"model": "", "choices": []}, {"model": "m-1", "choices": []}],
+            "m-1",
+        ),  # Azure's first chunk
         ([{"line": {"model": "m-1"}}], "m-1"),
         # what was said is not who said it
         ({"content": [{"model": "car"}], "tool_calls": [{"args": {"model": "car"}}]}, ""),
-        ({"model": {"nested": 1}}, ""),
+        ({"__llmtivo__": "app:Car", "fields": {"make": "Ford", "model": "Focus"}}, ""),
+        ({"make": "Ford", "model": "Focus"}, ""),
+        ({"model": {"nested": 1}, "usage": {}}, ""),
         ("text", ""),
         (None, ""),
     ],
@@ -41,6 +46,9 @@ def test_it_is_read_from_every_shape_of_answer(response, name):
         ("openai/gpt-4o", "gpt-4o", False),
         ("gpt-4o", "gpt-4o-2024-08-06", True),
         ("my-gpt-4o", "gpt-4o", True),
+        ("openai:gpt-4o", "gpt-4o", False),
+        ("gpt-4o", "openai/gpt-4o", False),
+        ("qwen2.5-coder:3b", "qwen2.5-coder:7b", True),
         ("gpt-4o", "", False),
     ],
 )
@@ -76,7 +84,7 @@ import pytest
 
 @pytest.mark.parametrize("n", [1, 2])
 def test_it(llmtivo, n):
-    answer = {"model": os.environ["SERVED"], "text": "hi"}
+    answer = {"model": os.environ["SERVED"], "output": "hi"}
     for q in os.environ["ASKS"]:
         llmtivo.call({"model": "a", "messages": q}, lambda: answer)
     assert "bad" not in os.environ["SERVED"]
@@ -115,6 +123,27 @@ def test_it_says_so_when_the_test_then_fails(run):
     result.stdout.fnmatch_lines(["a was served by a-001, now bad: *"])
 
 
+def test_a_stream_the_test_left_open_counts(pytester, monkeypatch):
+    pytester.makepyfile(
+        """
+        import os
+
+        held = []
+
+        def test_it(llmtivo):
+            said = {"model": os.environ["SERVED"], "choices": []}
+            stream = llmtivo.recorder.stream({"model": "a", "messages": "q"}, lambda: iter([said, 1]))
+            held.append(stream)
+            next(stream)
+        """
+    )
+    monkeypatch.setenv("SERVED", "a-001")
+    pytester.runpytest("--llmtivo=record")
+    monkeypatch.setenv("SERVED", "a-002")
+    result = pytester.runpytest("--llmtivo=record")
+    result.stdout.fnmatch_lines(["0 replayed, 1 recorded", "a was served by a-001, now a-002: *"])
+
+
 def test_a_call_added_to_a_tape_counts(run):
     run("a-001", "--llmtivo=record")
     result = run("a-002", "--llmtivo=replay-or-record", asks="qr")
@@ -126,7 +155,7 @@ def test_an_unreadable_old_tape_does_not_stop_its_replacement():
     for line in ("{}", "not json", '{"schema": 99}'):
         store.append_line("t", line)
         recorder = Recorder(store, "t", mode=Mode.RECORD, staged=True)
-        recorder.call({"model": "a", "messages": "q"}, lambda: {"model": "a-1"})
+        recorder.call({"model": "a", "messages": "q"}, lambda: {"model": "a-1", "output": ""})
         assert recorder.moved() == []
         recorder.discard()
         store.delete("t")
@@ -134,8 +163,8 @@ def test_an_unreadable_old_tape_does_not_stop_its_replacement():
 
 def test_the_command_line_names_it(tmp_path, capsys):
     recorder = Recorder(FileStore(tmp_path), "t", mode=Mode.RECORD)
-    recorder.call({"model": "x/a", "messages": "q"}, lambda: {"model": "a-001", "text": "hi"})
-    recorder.call({"model": "x/b", "messages": "q"}, lambda: {"model": "b", "text": "hi"})
+    recorder.call({"model": "x/a", "messages": "q"}, lambda: {"model": "a-001", "output": "hi"})
+    recorder.call({"model": "x/b", "messages": "q"}, lambda: {"model": "b", "output": "hi"})
     recorder.finish()
     main(["ls", str(tmp_path)])
     assert capsys.readouterr().out.rstrip().endswith("x/a (served by a-001), x/b")
