@@ -23,7 +23,7 @@ import hashlib
 import json
 import re
 import warnings
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from typing import Any
 
 from llmtivo.shelf import Shelf
@@ -31,6 +31,9 @@ from llmtivo.store import PARTIAL, CassetteStore
 
 #: Written on every interaction. Bumped when the on-disk record shape changes incompatibly.
 SCHEMA = 3
+
+#: The `outcome` of a recording kept although its test failed.
+FAILED = "failed"
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -86,6 +89,9 @@ class Interaction:
     schema: int = 1
     #: Which [fingerprint][llmtivo.keys] algorithm made `fingerprint`.
     fp: int = 1
+    #: How the test ended, on the FIRST interaction only and only when it failed: it speaks for the
+    #: whole tape. A field rather than a header line, because 0.2.0 ignores one and not the other.
+    outcome: str = ""
 
     def to_line(self, shelf: Shelf | None = None) -> str:
         """Raises `TypeError` for a response that is not JSON: a codec's job, not `repr`'s.
@@ -94,6 +100,8 @@ class Interaction:
         data = {f.name: getattr(self, f.name) for f in fields(self)}
         if self.error is None:
             del data["error"]
+        if not self.outcome:
+            del data["outcome"]
         if shelf is not None:
             data["request"], data["shelf"] = shelf.pack(self.request)
             data["schema"] = SCHEMA
@@ -160,6 +168,16 @@ class Cassette:
     def __len__(self) -> int:
         return len(self.load())
 
+    @property
+    def recorded_before(self) -> bool:
+        """Whether there is a tape that committing a staged recording would supersede."""
+        return self.store.exists(self._source)
+
+    @property
+    def outcome(self) -> str:
+        """How the test ended when this was recorded: `FAILED`, or empty."""
+        return next((item.outcome for item in self.load() if item.outcome), "")
+
     # ---- writing -------------------------------------------------------------------------
 
     def _begin(self, *, keep: bool) -> None:
@@ -216,6 +234,16 @@ class Cassette:
         if not self._compacted:
             self.store.compact(self._active)
             self._compacted = True
+
+    def mark(self, outcome: str) -> None:
+        """Say how the test ended, on a tape this run wrote to. One it only read is left alone."""
+        if self._before is None:
+            return
+        items = self.load()
+        marks = [outcome if n == 0 else "" for n in range(len(items))]
+        if [item.outcome for item in items] != marks:
+            pairs = zip(items, marks, strict=True)
+            self.rewrite([replace(item, outcome=mark) for item, mark in pairs])
 
     def commit(self) -> None:
         """Put a staged recording in place of the tape. An empty one means the test stopped calling."""
@@ -278,4 +306,5 @@ class Cassette:
             "interactions": len(items),
             "bytes": self.store.size_bytes(self._active),
             "models": sorted({i.model for i in items if i.model}),
+            "outcome": self.outcome,
         }

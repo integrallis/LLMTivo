@@ -141,7 +141,7 @@ def _block(mark: str, text: str) -> list[str]:
 
 def transcript(items: list[Interaction]) -> str:
     """Everything on a tape, as text."""
-    lines: list[str] = []
+    lines = ["(failed when recorded)", ""] if any(i.outcome == "failed" for i in items) else []
     before: list[tuple[str, str]] = []
     for item in sorted(
         items, key=lambda i: i.ordinal

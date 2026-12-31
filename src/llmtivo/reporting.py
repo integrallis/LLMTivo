@@ -50,6 +50,8 @@ class Report:
     drifted: int = 0
     #: Test -> how many recordings it did not reach.
     unplayed: dict[str, int] = field(default_factory=dict)
+    #: Failed test whose recording was kept -> whether that replaced a tape.
+    kept: dict[str, bool] = field(default_factory=dict)
     #: Model -> tokens in and out.
     tokens: dict[str, list[int]] = field(default_factory=dict)
 
@@ -78,6 +80,7 @@ class Report:
         self.recorded += theirs.recorded
         self.drifted += theirs.drifted
         self.unplayed |= theirs.unplayed
+        self.kept |= theirs.kept
         for model, spent in theirs.tokens.items():
             self._spend(model, *spent)
 
@@ -98,6 +101,10 @@ class Report:
     def details(self, prices: Prices) -> list[str]:
         """What there is to say beyond that."""
         lines = [f"  {test}: {count} unplayed" for test, count in sorted(self.unplayed.items())]
+        lines += [
+            f"  {test}: failed, recording kept" + (", replacing its tape" if replaced else "")
+            for test, replaced in sorted(self.kept.items())
+        ]
         if not self.tokens:
             return lines
         into, out = (sum(spent[side] for spent in self.tokens.values()) for side in (0, 1))

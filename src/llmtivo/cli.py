@@ -22,7 +22,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from llmtivo.cassette import SCHEMA, Cassette, Interaction
+from llmtivo.cassette import FAILED, SCHEMA, Cassette, Interaction
 from llmtivo.differences import places
 from llmtivo.keys import VERSION
 from llmtivo.redact import Redactor, env_secrets
@@ -72,6 +72,8 @@ def _ls(args: argparse.Namespace) -> int:
         summary = tape.summary()
         size = f"{summary['bytes'] / 1024:.1f}K"
         models = ", ".join(summary["models"])
+        if summary["outcome"] == FAILED:
+            models = f"{models} (failed when recorded)".lstrip()
         rows.append((str(summary["interactions"]), size, _age(tape.load()), tape.name, models))
     widths = [max(len(row[n]) for row in rows) for n in range(4)]
     for calls, size, age, name, models in rows:

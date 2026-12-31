@@ -229,6 +229,20 @@ pytest --llmtivo=record        # re-record everything. costs money.
 **A recording replaces the tape only if the test passes**, its teardown included. A run that fails,
 is skipped or is interrupted leaves the committed tape exactly as it was.
 
+To look into a failure, or to compare models when one of them gets it wrong, keep what a failed test
+recorded. Replaying it then fails the same way, for free:
+
+```bash
+pytest --llmtivo=record-new --llmtivo-keep-failed=missing   # only where there is no tape yet
+pytest --llmtivo=record --llmtivo-keep-failed=overwrite     # also in place of an existing tape
+```
+
+The summary lists what was kept, and `llmtivo ls` and `llmtivo show` say `failed when recorded` until
+a passing run re-records the tape. Provider errors count: a test that failed for want of an API key
+leaves a tape of that error. `record-new` replays a kept tape like any other, so use
+`--llmtivo=record` on that test to try again. Skipped and interrupted tests are never kept, nor are
+those that fail in setup or teardown.
+
 **A miss the application swallowed still fails the test.** An `except Exception` around a model call
 catches a cassette miss as readily as a provider error. A test that means to provoke one says so with
 `@pytest.mark.llmtivo(allow_violations=True)`.
